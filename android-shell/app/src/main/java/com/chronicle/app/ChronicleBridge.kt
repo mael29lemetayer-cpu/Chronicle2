@@ -82,12 +82,36 @@ class ChronicleBridge(
         compact: Boolean,
     ) {
         mainHandler.post {
-            val config = OverlayConfig(
+            val current = OverlayPrefs.load(context)
+            val config = current.copy(
                 enabled = enabled,
                 side = if (side == "left") "left" else "right",
                 yPercent = yPercent.coerceIn(10, 88),
-                opacity = opacity.coerceIn(0.3f, 1.0f),
+                opacity = opacity.coerceIn(0.0f, 1.0f),
                 compact = compact,
+            )
+            OverlayPrefs.save(context, config)
+            if (FloatingArrowService.isRunning) {
+                val intent = Intent(context, FloatingArrowService::class.java).apply {
+                    action = FloatingArrowService.ACTION_APPLY_CONFIG
+                }
+                context.startService(intent)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun updateOverlayStyle(
+        shape: String,
+        size: String,
+        color: String,
+    ) {
+        mainHandler.post {
+            val current = OverlayPrefs.load(context)
+            val config = current.copy(
+                shape = OverlayPrefs.sanitizeShape(shape),
+                size = OverlayPrefs.sanitizeSize(size),
+                color = OverlayPrefs.sanitizeColor(color),
             )
             OverlayPrefs.save(context, config)
             if (FloatingArrowService.isRunning) {

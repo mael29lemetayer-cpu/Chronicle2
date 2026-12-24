@@ -69,6 +69,8 @@ export function AtlasDisplayPopover({
   const labelSizeScale = atlasSettings?.labelSizeScale ?? 1;
   const territoryFillOpacity = atlasSettings?.territoryFillOpacity ?? 0.22;
   const territoryBorderWidth = atlasSettings?.territoryBorderWidth ?? 2.5;
+  const mapImageOpacity = atlasSettings?.mapImageOpacity ?? 1;
+  const pinOpacity = atlasSettings?.pinOpacity ?? 1;
   const mapBackdrop: MapBackdropStyle = atlasSettings?.mapBackdrop ?? 'original';
   const territoryStyle: TerritoryCartoStyle = atlasSettings?.territoryStyle ?? 'classic';
   const territoryColorMode: TerritoryColorMode = atlasSettings?.territoryColorMode ?? 'custom';
@@ -84,6 +86,8 @@ export function AtlasDisplayPopover({
     labelSizeScale,
     territoryFillOpacity,
     territoryBorderWidth,
+    mapImageOpacity,
+    pinOpacity,
     mapBackdrop,
     territoryStyle,
     territoryColorMode,
@@ -117,6 +121,8 @@ export function AtlasDisplayPopover({
       labelSizeScale: 1,
       territoryFillOpacity: 0.22,
       territoryBorderWidth: 2.5,
+      mapImageOpacity: 1,
+      pinOpacity: 1,
       mapBackdrop: 'original',
       territoryStyle: 'classic',
       territoryColorMode: 'custom',
@@ -365,19 +371,19 @@ export function AtlasDisplayPopover({
         </div>
       </label>
 
-      {/* Territory Styling Sliders — wide 0%..80% fill & 0.5..10px border */}
-      <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-[var(--border)]/70">
+      {/* Transparency & Border Sliders — full 0%..100% territory fill, map image & pin opacity */}
+      <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border)]/70">
         <label className="block space-y-1">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-medium text-[var(--ink)]">Territory Fill</span>
-            <span className="font-mono-code tabular-nums text-[var(--ink-muted)]">
+            <span className="font-mono-code tabular-nums text-[var(--accent)] font-semibold">
               {Math.round(territoryFillOpacity * 100)}%
             </span>
           </div>
           <input
             type="range"
             min={0}
-            max={0.8}
+            max={1}
             step={0.02}
             value={territoryFillOpacity}
             aria-label="Global territory fill opacity"
@@ -406,6 +412,50 @@ export function AtlasDisplayPopover({
             onPointerDown={() => setUndoStack((prev) => pushCustomizeUndo(prev, currentSnapshot))}
             onChange={(e) =>
               onUpdateAtlasSettings({ territoryBorderWidth: Number(e.target.value) })
+            }
+            className="w-full accent-[var(--accent)] cursor-pointer"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-[var(--ink)]">Map Image</span>
+            <span className="font-mono-code tabular-nums text-[var(--accent)] font-semibold">
+              {Math.round(mapImageOpacity * 100)}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0.1}
+            max={1}
+            step={0.02}
+            value={mapImageOpacity}
+            aria-label="Map artwork opacity"
+            onPointerDown={() => setUndoStack((prev) => pushCustomizeUndo(prev, currentSnapshot))}
+            onChange={(e) =>
+              onUpdateAtlasSettings({ mapImageOpacity: Number(e.target.value) })
+            }
+            className="w-full accent-[var(--accent)] cursor-pointer"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-[var(--ink)]">Pins &amp; Labels</span>
+            <span className="font-mono-code tabular-nums text-[var(--accent)] font-semibold">
+              {Math.round(pinOpacity * 100)}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={pinOpacity}
+            aria-label="Global pin and marker opacity"
+            onPointerDown={() => setUndoStack((prev) => pushCustomizeUndo(prev, currentSnapshot))}
+            onChange={(e) =>
+              onUpdateAtlasSettings({ pinOpacity: Number(e.target.value) })
             }
             className="w-full accent-[var(--accent)] cursor-pointer"
           />

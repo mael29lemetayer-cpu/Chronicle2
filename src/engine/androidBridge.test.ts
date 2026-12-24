@@ -24,20 +24,26 @@ test('parseLaunchParams detects overlay window mode and deep-link route/entryId'
   assert.equal(deep.initialEntryId, 'ent_123');
 });
 
-test('clampOverlayConfig enforces safe bounds for Android WindowManager coordinates', () => {
+test('clampOverlayConfig enforces safe bounds including 0% stealth opacity and style fields', () => {
   const clamped = clampOverlayConfig({
     enabled: true,
     side: 'left',
     yPercent: 99,
-    opacity: 0.1,
+    opacity: 0,
     compact: false,
+    shape: 'circle',
+    size: 'lg',
+    color: '#0f9',
   });
   assert.deepEqual(clamped, {
     enabled: true,
     side: 'left',
     yPercent: 88,
-    opacity: 0.3,
+    opacity: 0,
     compact: false,
+    shape: 'circle',
+    size: 'lg',
+    color: '#00FF99',
   });
 
   const low = clampOverlayConfig({
@@ -46,9 +52,24 @@ test('clampOverlayConfig enforces safe bounds for Android WindowManager coordina
     yPercent: -5,
     opacity: 2.5,
     compact: true,
+    shape: 'invalid' as unknown as 'tab',
+    size: 'huge' as unknown as 'md',
+    color: 'not-a-color',
   });
   assert.equal(low.yPercent, 10);
   assert.equal(low.opacity, 1);
+  assert.equal(low.shape, 'tab');
+  assert.equal(low.size, 'md');
+  assert.equal(low.color, '');
+
+  const negOpacity = clampOverlayConfig({
+    enabled: true,
+    side: 'right',
+    yPercent: 50,
+    opacity: -0.4,
+    compact: true,
+  });
+  assert.equal(negOpacity.opacity, 0);
 });
 
 test('Android bridge adapter safely handles browser absence and native calls', () => {
@@ -61,6 +82,7 @@ test('Android bridge adapter safely handles browser absence and native calls', (
   });
 
   let syncedArgs: unknown[] | null = null;
+  let syncedStyleArgs: unknown[] | null = null;
   let dbNotified = false;
   const mockBridge: ChronicleAndroidBridge = {
     isNativeAndroid: () => true,
@@ -69,6 +91,9 @@ test('Android bridge adapter safely handles browser absence and native calls', (
     isOverlayRunning: () => true,
     updateOverlayConfig: (...args) => {
       syncedArgs = args;
+    },
+    updateOverlayStyle: (...args) => {
+      syncedStyleArgs = args;
     },
     notifyDatabaseUpdated: () => {
       dbNotified = true;
@@ -91,11 +116,15 @@ test('Android bridge adapter safely handles browser absence and native calls', (
       yPercent: 45,
       opacity: 0.85,
       compact: true,
+      shape: 'pill',
+      size: 'sm',
+      color: '#4F46E5',
     },
     detected,
   );
   assert.equal(synced, true);
   assert.deepEqual(syncedArgs, [true, 'right', 45, 0.85, true]);
+  assert.deepEqual(syncedStyleArgs, ['pill', 'sm', '#4F46E5']);
 
   assert.equal(notifyAndroidDbUpdated(detected), true);
   assert.equal(dbNotified, true);

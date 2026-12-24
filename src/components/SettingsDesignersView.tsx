@@ -6,6 +6,7 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   CheckCircle2,
   Cloud,
@@ -83,6 +84,12 @@ import {
   getAndroidBridge,
   getAndroidOverlayStatus,
 } from '../engine/androidBridge';
+import {
+  FLOATING_ARROW_COLOR_SWATCHES,
+  FLOATING_ARROW_SHAPES,
+  FLOATING_ARROW_SIZES,
+  getFloatingArrowHandleStyle,
+} from './FloatingArrowOverlay';
 import {
   AVAILABLE_KIND_ICONS,
   AVAILABLE_NODE_SHAPES,
@@ -4934,14 +4941,60 @@ export function SettingsDesignersView({
           <StudioAccordionSection
             emoji="⚡"
             title="Floating Quick-Capture Arrow"
-            subtitle="Draggable screen-edge handle for logging updates while reading"
-            meta={db.settings.floatingArrowEnabled ? `On · ${db.settings.floatingArrowSide}` : 'Off'}
+            subtitle="Customize form, size, color, transparency & edge dock"
+            meta={
+              db.settings.floatingArrowEnabled
+                ? `On · ${db.settings.floatingArrowSide} · ${Math.round(db.settings.floatingArrowOpacity * 100)}%`
+                : 'Off'
+            }
             open={isSectionOpen('app:arrow')}
             onToggle={(next) => toggleSection('app:arrow', next)}
           >
             <p className="text-xs text-[var(--muted)] -mt-1 leading-relaxed">
-              Docks along the screen edge for fast logging while reading. Inside the native Android shell, it floats above other apps like your e-reader.
+              Docks along the screen edge for fast logging while reading. Inside the Android APK, it floats above other apps like your e-reader with the exact same shape, size, color, and visibility.
             </p>
+
+            {/* Live Edge Handle Preview */}
+            {(() => {
+              const previewSide = db.settings.floatingArrowSide;
+              const previewShape = db.settings.floatingArrowShape ?? 'tab';
+              const previewSize = db.settings.floatingArrowSize ?? 'md';
+              const previewColor = db.settings.floatingArrowColor ?? '';
+              const previewOpacity = db.settings.floatingArrowOpacity;
+              const previewVisuals = getFloatingArrowHandleStyle({
+                side: previewSide,
+                shape: previewShape,
+                size: previewSize,
+                color: previewColor,
+                opacity: previewOpacity,
+              });
+              return (
+                <div className="relative h-24 rounded-xl border border-[var(--border)] bg-[var(--canvas)] overflow-hidden flex items-center justify-center">
+                  {/* Subtle reading-page mock lines behind arrow so transparency is immediately clear */}
+                  <div className="pointer-events-none select-none w-3/4 space-y-2 opacity-25">
+                    <div className="h-2 w-full rounded bg-[var(--ink-muted)]" />
+                    <div className="h-2 w-5/6 rounded bg-[var(--ink-muted)]" />
+                    <div className="h-2 w-4/5 rounded bg-[var(--ink-muted)]" />
+                    <div className="h-2 w-2/3 rounded bg-[var(--ink-muted)]" />
+                  </div>
+                  <div className="absolute bottom-1.5 left-2.5 text-[10px] font-mono-code text-[var(--muted)]">
+                    Live preview · {previewOpacity <= 0.01 ? 'Stealth (0% — still tappable)' : `${Math.round(previewOpacity * 100)}% visible`}
+                  </div>
+                  <div
+                    aria-hidden="true"
+                    style={previewVisuals.style}
+                    className={`absolute top-1/2 -translate-y-1/2 ${previewVisuals.className}`}
+                  >
+                    {previewSide === 'right' ? (
+                      <ChevronLeft className={previewVisuals.iconClassName} />
+                    ) : (
+                      <ChevronRight className={previewVisuals.iconClassName} />
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             <label className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs text-[var(--text)] cursor-pointer">
               <span className="font-semibold">Show draggable edge arrow</span>
               <input
@@ -4952,11 +5005,12 @@ export function SettingsDesignersView({
               />
             </label>
 
+            {/* Dock Side */}
             <div className="grid grid-cols-2 gap-2 text-xs">
               <button
                 type="button"
                 onClick={() => onUpdateSettings({ floatingArrowSide: 'left' })}
-                className={`rounded-xl border py-2 font-semibold ${
+                className={`rounded-xl border py-2 font-semibold cursor-pointer ${
                   db.settings.floatingArrowSide === 'left'
                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                     : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)]'
@@ -4967,7 +5021,7 @@ export function SettingsDesignersView({
               <button
                 type="button"
                 onClick={() => onUpdateSettings({ floatingArrowSide: 'right' })}
-                className={`rounded-xl border py-2 font-semibold ${
+                className={`rounded-xl border py-2 font-semibold cursor-pointer ${
                   db.settings.floatingArrowSide === 'right'
                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                     : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)]'
@@ -4977,22 +5031,156 @@ export function SettingsDesignersView({
               </button>
             </div>
 
-            <div className="flex flex-col gap-1 text-xs">
+            {/* Form / Shape Selector */}
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between text-[var(--muted)]">
+                <span className="font-medium text-[var(--text)]">Form / Shape</span>
+                <span className="text-[11px]">
+                  {FLOATING_ARROW_SHAPES.find((s) => s.id === (db.settings.floatingArrowShape ?? 'tab'))?.desc}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {FLOATING_ARROW_SHAPES.map((opt) => {
+                  const active = (db.settings.floatingArrowShape ?? 'tab') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ floatingArrowShape: opt.id })}
+                      className={`rounded-lg border px-1.5 py-2 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--accent)]/50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Size Selector */}
+            <div className="space-y-1.5 text-xs">
+              <span className="font-medium text-[var(--text)]">Size</span>
+              <div className="grid grid-cols-4 gap-1.5">
+                {FLOATING_ARROW_SIZES.map((opt) => {
+                  const active = (db.settings.floatingArrowSize ?? 'md') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ floatingArrowSize: opt.id })}
+                      className={`rounded-lg border py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--accent)]/50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Color Selector */}
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[var(--text)]">Color</span>
+                <span className="font-mono-code text-[11px] text-[var(--muted)]">
+                  {db.settings.floatingArrowColor || 'Theme default'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ floatingArrowColor: '' })}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    !db.settings.floatingArrowColor
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)]'
+                  }`}
+                >
+                  Theme
+                </button>
+                {FLOATING_ARROW_COLOR_SWATCHES.map((sw) => {
+                  const active =
+                    (db.settings.floatingArrowColor ?? '').toUpperCase() === sw.hex.toUpperCase();
+                  return (
+                    <button
+                      key={sw.hex}
+                      type="button"
+                      onClick={() => onUpdateSettings({ floatingArrowColor: sw.hex })}
+                      title={sw.label}
+                      aria-label={`Set floating arrow color to ${sw.label}`}
+                      style={{ backgroundColor: sw.hex }}
+                      className={`h-7 w-7 rounded-lg border-2 transition-transform cursor-pointer ${
+                        active
+                          ? 'border-[var(--ink)] scale-110 ring-2 ring-[var(--accent)]/40'
+                          : 'border-white/40 hover:scale-105'
+                      }`}
+                    />
+                  );
+                })}
+                <label
+                  title="Pick any custom color"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text)] cursor-pointer"
+                >
+                  <input
+                    type="color"
+                    value={db.settings.floatingArrowColor || '#4F46E5'}
+                    onChange={(e) => onUpdateSettings({ floatingArrowColor: e.target.value.toUpperCase() })}
+                    aria-label="Custom floating arrow color"
+                    className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
+                  />
+                  Custom
+                </label>
+              </div>
+            </div>
+
+            {/* Transparency / Visibility Slider (0% stealth invisible -> 100% solid deep) */}
+            <div className="flex flex-col gap-1.5 text-xs">
               <div className="flex justify-between text-[var(--muted)]">
-                <span>Edge tab opacity</span>
-                <span className="tabular-nums">{Math.round(db.settings.floatingArrowOpacity * 100)}%</span>
+                <span className="font-medium text-[var(--text)]">Visibility / Transparency</span>
+                <span className="font-mono-code tabular-nums text-[var(--accent)] font-semibold">
+                  {Math.round(db.settings.floatingArrowOpacity * 100)}%
+                  {db.settings.floatingArrowOpacity <= 0.01 ? ' (Invisible)' : ''}
+                </span>
               </div>
               <input
                 type="range"
-                min="0.3"
+                min="0"
                 max="1"
-                step="0.05"
+                step="0.02"
+                aria-label="Floating arrow visibility"
                 value={db.settings.floatingArrowOpacity}
                 onChange={(e) =>
                   onUpdateSettings({ floatingArrowOpacity: Number(e.target.value) })
                 }
-                className="w-full"
+                className="w-full accent-[var(--accent)] cursor-pointer"
               />
+              <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                {[
+                  { label: '0% Stealth', val: 0 },
+                  { label: '25% Faint', val: 0.25 },
+                  { label: '60% Soft', val: 0.6 },
+                  { label: '100% Deep', val: 1 },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => onUpdateSettings({ floatingArrowOpacity: preset.val })}
+                    className={`rounded-md border px-2 py-0.5 font-medium cursor-pointer ${
+                      Math.abs(db.settings.floatingArrowOpacity - preset.val) < 0.02
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <label className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs text-[var(--text)] cursor-pointer">

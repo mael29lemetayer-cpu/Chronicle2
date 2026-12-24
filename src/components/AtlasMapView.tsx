@@ -198,10 +198,12 @@ function borderDashForStyle(style?: LineStyle): string | undefined {
 function MapImageLayer({
   map,
   backdropFilter,
+  imageOpacity = 1,
   onAspectRatio,
 }: {
   map: StoryMap;
   backdropFilter?: string;
+  imageOpacity?: number;
   onAspectRatio?: (ratio: number) => void;
 }) {
   const src = useMediaUrl(map.imageBlobKey, map.imageDataUrl);
@@ -216,19 +218,24 @@ function MapImageLayer({
       </div>
     );
   }
+  const safeOpacity = Math.max(0.1, Math.min(1, Number.isFinite(imageOpacity) ? imageOpacity : 1));
+  const imgStyle: React.CSSProperties = {
+    opacity: safeOpacity,
+    ...(backdropFilter && backdropFilter !== 'none' ? { filter: backdropFilter } : {}),
+  };
   return (
     <img
       src={src}
       alt={map.name}
       draggable={false}
-      style={backdropFilter && backdropFilter !== 'none' ? { filter: backdropFilter } : undefined}
+      style={imgStyle}
       onLoad={(e) => {
         const img = e.currentTarget;
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           onAspectRatio?.(img.naturalWidth / img.naturalHeight);
         }
       }}
-      className="block w-full h-auto select-none pointer-events-none transition-[filter] duration-200"
+      className="block w-full h-auto select-none pointer-events-none transition-[filter,opacity] duration-200"
     />
   );
 }
@@ -364,6 +371,23 @@ export function AtlasMapView({
     } else {
       setLocalAtlasOverride((prev) => ({ ...prev, ...patch }));
     }
+    // When adjusting the global Territory Fill slider, clear stale per-territory
+    // fillOpacity overrides on the active map so every territory responds immediately.
+    if (
+      patch.territoryFillOpacity !== undefined &&
+      activeMap &&
+      activeMap.pins.some((p) => isTerritoryPin(p) && p.fillOpacity !== undefined)
+    ) {
+      onUpdateMap(activeMap.id, (prev) => ({
+        ...prev,
+        pins: prev.pins.map((p) =>
+          isTerritoryPin(p) && p.fillOpacity !== undefined
+            ? { ...p, fillOpacity: undefined }
+            : p,
+        ),
+        updatedAt: Date.now(),
+      }));
+    }
   };
 
   // Global display preferences (live-updated via Display popover)
@@ -372,6 +396,8 @@ export function AtlasMapView({
   const labelSizeScale = effectiveAtlasSettings.labelSizeScale ?? 1;
   const territoryFillOpacity = effectiveAtlasSettings.territoryFillOpacity ?? 0.22;
   const territoryBorderWidth = effectiveAtlasSettings.territoryBorderWidth ?? 2.5;
+  const mapImageOpacity = effectiveAtlasSettings.mapImageOpacity ?? 1;
+  const pinOpacity = effectiveAtlasSettings.pinOpacity ?? 1;
   const mapBackdrop = effectiveAtlasSettings.mapBackdrop ?? 'original';
   const territoryStyle = effectiveAtlasSettings.territoryStyle ?? 'classic';
   const territoryColorMode = effectiveAtlasSettings.territoryColorMode ?? 'custom';
@@ -2812,7 +2838,11 @@ export function AtlasMapView({
               isGesturing || isCameraAnimating ? '' : 'transition-transform duration-150 ease-out'
             }`}
           >
-            <MapImageLayer map={activeMap} backdropFilter={backdropFilter} />
+            <MapImageLayer
+              map={activeMap}
+              backdropFilter={backdropFilter}
+              imageOpacity={mapImageOpacity}
+            />
 
             {/* SVG LAYER 1: Drawn Territories + Draft Border + Snap Reticle + Vertex Edit Handles */}
             <svg
@@ -2837,15 +2867,15 @@ export function AtlasMapView({
                         patternUnits="userSpaceOnUse"
                         patternTransform="rotate(45)"
                       >
-                        <rect width="2.4" height="2.4" fill={patColor} fillOpacity="0.18" />
+                        <rect width="2.4" height="2.4" fill={patColor} fillOpacity="0.32" />
                         <line
                           x1="0"
                           y1="0"
                           x2="0"
                           y2="2.4"
                           stroke={patColor}
-                          strokeWidth="0.65"
-                          strokeOpacity="0.68"
+                          strokeWidth="0.7"
+                          strokeOpacity="0.95"
                         />
                       </pattern>
                     );
@@ -2858,8 +2888,8 @@ export function AtlasMapView({
                       height="2.6"
                       patternUnits="userSpaceOnUse"
                     >
-                      <rect width="2.6" height="2.6" fill={patColor} fillOpacity="0.14" />
-                      <circle cx="1.3" cy="1.3" r="0.48" fill={patColor} fillOpacity="0.72" />
+                      <rect width="2.6" height="2.6" fill={patColor} fillOpacity="0.28" />
+                      <circle cx="1.3" cy="1.3" r="0.52" fill={patColor} fillOpacity="0.95" />
                     </pattern>
                   );
                 })}
@@ -2880,11 +2910,14 @@ export function AtlasMapView({
                   baseOpacity,
                   territoryBorderWidth,
                 );
-                const fillAlpha = isSelected
-                  ? Math.min(0.75, carto.fillOpacity + 0.14)
-                  : isHovered
-                    ? Math.min(0.68, carto.fillOpacity + 0.08)
-                    : carto.fillOpacity;
+                const fillAlpha =
+                  carto.fillOpacity <= 0
+                    ? 0
+                    : isSelected
+                      ? Math.min(1, carto.fillOpacity + 0.12)
+                      : isHovered
+                        ? Math.min(1, carto.fillOpacity + 0.06)
+                        : carto.fillOpacity;
                 const usePattern = terr.fillPattern && terr.fillPattern !== 'solid';
 
                 // Apply live vertex drag preview if editing this territory
@@ -2928,7 +2961,7 @@ export function AtlasMapView({
                     <path
                       d={d}
                       fill={usePattern ? `url(#terr_pat_${terr.id})` : color}
-                      fillOpacity={usePattern ? Math.min(1, fillAlpha + 0.45) : fillAlpha}
+                      fillOpacity={fillAlpha}
                       stroke={color}
                       strokeWidth={strokeW}
                       strokeDasharray={effectiveDash}
@@ -3285,6 +3318,7 @@ export function AtlasMapView({
                   style={{
                     left: `${renderX}%`,
                     top: `${renderY}%`,
+                    opacity: pinOpacity,
                     transform: `translate(-50%, -50%) scale(${1 / Math.sqrt(zoom)})`,
                   }}
                   onPointerDown={(e) => {
@@ -3466,12 +3500,16 @@ export function AtlasMapView({
                   ? 0.72
                   : 1;
 
+              const fogDimmedPin =
+                fogMode === 'dim' && !isEntryDiscoveredAt(index, pin.entryId, story.viewChapter);
+
               return (
                 <div
                   key={pin.id}
                   style={{
                     left: `${renderX}%`,
                     top: `${renderY}%`,
+                    opacity: fogDimmedPin ? Math.min(0.3, pinOpacity) : pinOpacity,
                     transform: `translate(-50%, -50%) scale(${(1 / Math.sqrt(zoom)) * compactPinFactor})`,
                   }}
                   onPointerDown={(e) => {
@@ -3485,10 +3523,6 @@ export function AtlasMapView({
                   }}
                   className={`absolute z-20 flex flex-col items-center transition-opacity ${
                     mode === 'move' ? 'cursor-move' : 'cursor-pointer'
-                  } ${
-                    fogMode === 'dim' && !isEntryDiscoveredAt(index, pin.entryId, story.viewChapter)
-                      ? 'opacity-30'
-                      : ''
                   }`}
                 >
                   {/* Live Tracked Character Portraits right above their current stop! */}
@@ -5235,14 +5269,28 @@ export function AtlasMapView({
                 <label className="block space-y-1">
                   <div className="flex items-center justify-between text-xs font-medium text-[var(--ink)]">
                     <span>Territory Fill Opacity</span>
-                    <span className="font-mono-code tabular-nums text-[11px] text-[var(--ink-muted)]">
-                      {Math.round((editingPin.fillOpacity ?? territoryFillOpacity) * 100)}%
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {editingPin.fillOpacity !== undefined && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            patchEditingPinWithUndo({ fillOpacity: undefined });
+                          }}
+                          className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          Use global
+                        </button>
+                      )}
+                      <span className="font-mono-code tabular-nums text-[11px] text-[var(--ink-muted)]">
+                        {Math.round((editingPin.fillOpacity ?? territoryFillOpacity) * 100)}%
+                      </span>
+                    </div>
                   </div>
                   <input
                     type="range"
                     min={0}
-                    max={0.8}
+                    max={1}
                     step={0.02}
                     value={editingPin.fillOpacity ?? territoryFillOpacity}
                     onPointerDown={pushEditingPinSnapshot}

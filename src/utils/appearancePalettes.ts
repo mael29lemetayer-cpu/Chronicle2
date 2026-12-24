@@ -794,35 +794,38 @@ export function getCartographicTerritoryMetrics(
   haloOpacity: number;
   labelVariant: 'default' | 'parchment' | 'contrast';
 } {
+  const safeBase = Math.max(0, Math.min(1, Number.isFinite(baseFillOpacity) ? baseFillOpacity : 0.22));
+  const safeBorder = Math.max(0.5, Math.min(10, Number.isFinite(baseBorderWidth) ? baseBorderWidth : 2.5));
+
   switch (style) {
     case 'parchment':
       return {
-        fillOpacity: Math.max(0.08, baseFillOpacity * 0.72),
-        borderWidth: Math.max(1.5, baseBorderWidth * 0.85),
+        fillOpacity: safeBase === 0 ? 0 : Number((safeBase * 0.78).toFixed(3)),
+        borderWidth: Math.max(1.5, safeBorder * 0.85),
         forceDash: '6 3',
         haloOpacity: 0.45,
         labelVariant: 'parchment',
       };
     case 'outline':
       return {
-        fillOpacity: 0.03,
-        borderWidth: Math.max(2.2, baseBorderWidth * 1.15),
+        fillOpacity: safeBase === 0 ? 0 : Number((safeBase * 0.28).toFixed(3)),
+        borderWidth: Math.max(2.2, safeBorder * 1.15),
         forceDash: undefined,
         haloOpacity: 0.35,
         labelVariant: 'default',
       };
     case 'contrast':
       return {
-        fillOpacity: Math.min(0.65, baseFillOpacity + 0.1),
-        borderWidth: Math.min(10, baseBorderWidth + 1.2),
+        fillOpacity: safeBase === 0 ? 0 : Math.min(1, Number((safeBase + 0.12).toFixed(3))),
+        borderWidth: Math.min(10, safeBorder + 1.2),
         forceDash: undefined,
         haloOpacity: 0.7,
         labelVariant: 'contrast',
       };
     default:
       return {
-        fillOpacity: baseFillOpacity,
-        borderWidth: baseBorderWidth,
+        fillOpacity: safeBase,
+        borderWidth: safeBorder,
         forceDash: undefined,
         haloOpacity: 0.2,
         labelVariant: 'default',

@@ -180,37 +180,37 @@ class FloatingArrowService : Service() {
     private fun attachEdgeArrow() {
         val config = OverlayPrefs.load(this)
         val dm = screenMetrics()
-        val tabWidthPx = dp(30)
-        val tabHeightPx = dp(52)
+        val spec = computeArrowSpec(config)
 
         val params = WindowManager.LayoutParams(
-            tabWidthPx,
-            tabHeightPx,
+            spec.widthPx,
+            spec.heightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (config.side == "left") 0 else dm.widthPixels - tabWidthPx
-            y = ((dm.heightPixels * config.yPercent) / 100f - tabHeightPx / 2f)
+            x = if (config.side == "left") spec.edgeInsetPx else dm.widthPixels - spec.widthPx - spec.edgeInsetPx
+            y = ((dm.heightPixels * config.yPercent) / 100f - spec.heightPx / 2f)
                 .roundToInt()
-                .coerceIn(dp(48), dm.heightPixels - tabHeightPx - dp(48))
+                .coerceIn(dp(48), dm.heightPixels - spec.heightPx - dp(48))
         }
 
         val icon = ImageView(this).apply {
             setImageResource(R.drawable.ic_overlay_arrow)
             rotation = if (config.side == "left") 180f else 0f
             scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setColorFilter(spec.iconColor)
         }
 
         val container = FrameLayout(this).apply {
             alpha = config.opacity
-            background = makeTabDrawable(config.side)
-            elevation = dp(6).toFloat()
+            background = makeArrowDrawable(config, spec)
+            elevation = if (config.shape == "chevron") 0f else dp(6).toFloat()
             addView(
                 icon,
-                FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                FrameLayout.LayoutParams(spec.iconPx, spec.iconPx, Gravity.CENTER)
             )
         }
 
@@ -223,6 +223,8 @@ class FloatingArrowService : Service() {
 
         container.setOnTouchListener { _, event ->
             val currentParams = arrowParams ?: return@setOnTouchListener false
+            val w = currentParams.width
+            val h = currentParams.height
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -240,26 +242,27 @@ class FloatingArrowService : Service() {
                     }
                     if (dragging) {
                         val metrics = screenMetrics()
-                        currentParams.x = (startX + dx).coerceIn(0, metrics.widthPixels - tabWidthPx)
-                        currentParams.y = (startY + dy).coerceIn(dp(36), metrics.heightPixels - tabHeightPx - dp(36))
+                        currentParams.x = (startX + dx).coerceIn(0, metrics.widthPixels - w)
+                        currentParams.y = (startY + dy).coerceIn(dp(36), metrics.heightPixels - h - dp(36))
                         windowManager.updateViewLayout(container, currentParams)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragging) {
+                        val saved = OverlayPrefs.load(this)
+                        val liveSpec = computeArrowSpec(saved)
                         val metrics = screenMetrics()
-                        val snapSide = if (currentParams.x + tabWidthPx / 2 < metrics.widthPixels / 2) "left" else "right"
-                        currentParams.x = if (snapSide == "left") 0 else metrics.widthPixels - tabWidthPx
-                        val yPercent = (((currentParams.y + tabHeightPx / 2f) / metrics.heightPixels) * 100f)
+                        val snapSide = if (currentParams.x + w / 2 < metrics.widthPixels / 2) "left" else "right"
+                        currentParams.x = if (snapSide == "left") liveSpec.edgeInsetPx else metrics.widthPixels - w - liveSpec.edgeInsetPx
+                        val yPercent = (((currentParams.y + h / 2f) / metrics.heightPixels) * 100f)
                             .roundToInt()
                             .coerceIn(10, 88)
-                        container.background = makeTabDrawable(snapSide)
+                        val updated = saved.copy(side = snapSide, yPercent = yPercent)
+                        OverlayPrefs.save(this, updated)
+                        container.background = makeArrowDrawable(updated, liveSpec)
                         icon.rotation = if (snapSide == "left") 180f else 0f
                         windowManager.updateViewLayout(container, currentParams)
-
-                        val saved = OverlayPrefs.load(this)
-                        OverlayPrefs.save(this, saved.copy(side = snapSide, yPercent = yPercent))
                     } else {
                         expandDrawer()
                     }
@@ -453,17 +456,24 @@ class FloatingArrowService : Service() {
         val arrow = arrowView ?: return
         val params = arrowParams ?: return
         val dm = screenMetrics()
-        val tabWidthPx = params.width
-        val tabHeightPx = params.height
+        val spec = computeArrowSpec(config)
 
-        arrow.alpha = config.opacity
-        arrow.background = makeTabDrawable(config.side)
-        arrowIconView?.rotation = if (config.side == "left") 180f else 0f
+        params.width = spec.widthPx
+        params.height = spec.heightPx
+        arrow.alpha = config.opacity.coerceIn(0.0f, 1.0f)
+        arrow.background = makeArrowDrawable(config, spec)
+        arrow.elevation = if (config.shape == "chevron") 0f else dp(6).toFloat()
 
-        params.x = if (config.side == "left") 0 else dm.widthPixels - tabWidthPx
-        params.y = ((dm.heightPixels * config.yPercent) / 100f - tabHeightPx / 2f)
+        arrowIconView?.apply {
+            rotation = if (config.side == "left") 180f else 0f
+            setColorFilter(spec.iconColor)
+            layoutParams = FrameLayout.LayoutParams(spec.iconPx, spec.iconPx, Gravity.CENTER)
+        }
+
+        params.x = if (config.side == "left") spec.edgeInsetPx else dm.widthPixels - spec.widthPx - spec.edgeInsetPx
+        params.y = ((dm.heightPixels * config.yPercent) / 100f - spec.heightPx / 2f)
             .roundToInt()
-            .coerceIn(dp(48), dm.heightPixels - tabHeightPx - dp(48))
+            .coerceIn(dp(48), dm.heightPixels - spec.heightPx - dp(48))
 
         try {
             windowManager.updateViewLayout(arrow, params)
@@ -501,15 +511,94 @@ class FloatingArrowService : Service() {
         isExpanded = false
     }
 
-    private fun makeTabDrawable(side: String): GradientDrawable {
-        val r = dp(14).toFloat()
+    private data class ArrowVisualSpec(
+        val widthPx: Int,
+        val heightPx: Int,
+        val iconPx: Int,
+        val edgeInsetPx: Int,
+        val fillColor: Int,
+        val strokeColor: Int,
+        val iconColor: Int,
+    )
+
+    private fun computeArrowSpec(config: OverlayConfig): ArrowVisualSpec {
+        val scale = when (config.size) {
+            "xs" -> 0.78f
+            "sm" -> 0.90f
+            "lg" -> 1.24f
+            else -> 1.0f
+        }
+        val (baseW, baseH, baseIcon, insetDp) = when (config.shape) {
+            "circle" -> intArrayOf(42, 42, 20, 6)
+            "pill" -> intArrayOf(32, 52, 19, 6)
+            "bookmark" -> intArrayOf(34, 52, 20, 0)
+            "chevron" -> intArrayOf(32, 48, 24, 2)
+            else -> intArrayOf(30, 52, 20, 0)
+        }
+        val parsedFill = if (config.color.isNotBlank()) {
+            try {
+                Color.parseColor(config.color)
+            } catch (_: IllegalArgumentException) {
+                Color.parseColor("#3730A3")
+            }
+        } else {
+            Color.parseColor("#3730A3")
+        }
+        val r = Color.red(parsedFill)
+        val g = Color.green(parsedFill)
+        val b = Color.blue(parsedFill)
+        val luminance = (0.299f * r + 0.587f * g + 0.114f * b)
+        val contrastIcon = if (luminance > 170f) Color.parseColor("#0F172A") else Color.WHITE
+        val iconColor = if (config.shape == "chevron") parsedFill else contrastIcon
+        val strokeColor = Color.argb(
+            180,
+            (r + (255 - r) * 0.35f).roundToInt().coerceIn(0, 255),
+            (g + (255 - g) * 0.35f).roundToInt().coerceIn(0, 255),
+            (b + (255 - b) * 0.35f).roundToInt().coerceIn(0, 255),
+        )
+        return ArrowVisualSpec(
+            widthPx = dp((baseW * scale).roundToInt()),
+            heightPx = dp((baseH * scale).roundToInt()),
+            iconPx = dp((baseIcon * scale).roundToInt()),
+            edgeInsetPx = dp(insetDp),
+            fillColor = parsedFill,
+            strokeColor = strokeColor,
+            iconColor = iconColor,
+        )
+    }
+
+    private fun makeArrowDrawable(config: OverlayConfig, spec: ArrowVisualSpec): GradientDrawable {
+        if (config.shape == "chevron") {
+            return GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+            }
+        }
         return GradientDrawable().apply {
-            setColor(Color.parseColor("#3730A3"))
-            setStroke(dp(1), Color.parseColor("#818CF8"))
-            cornerRadii = if (side == "left") {
-                floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
-            } else {
-                floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+            setColor(spec.fillColor)
+            setStroke(dp(1), spec.strokeColor)
+            when (config.shape) {
+                "circle" -> {
+                    shape = GradientDrawable.OVAL
+                }
+                "pill" -> {
+                    cornerRadius = dp(999).toFloat()
+                }
+                "bookmark" -> {
+                    val r = dp(4).toFloat()
+                    cornerRadii = if (config.side == "left") {
+                        floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+                    } else {
+                        floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+                    }
+                }
+                else -> {
+                    val r = dp(14).toFloat()
+                    cornerRadii = if (config.side == "left") {
+                        floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+                    } else {
+                        floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+                    }
+                }
             }
         }
     }

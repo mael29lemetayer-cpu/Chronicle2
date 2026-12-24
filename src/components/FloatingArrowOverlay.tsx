@@ -15,6 +15,8 @@ import type {
   CompiledStoryIndex,
   Entry,
   ExecutionPlan,
+  FloatingArrowShape,
+  FloatingArrowSize,
   Kind,
   MediaItem,
   OpSource,
@@ -24,9 +26,183 @@ import type {
 } from '../types/chronicle';
 import { formatUnitLabel, normalizeName } from '../engine/normalize';
 import { getEntrySnapshot, getVisibleEntrySnapshots } from '../engine/storyIndex';
+import { sanitizeOverlayHexColor } from '../engine/androidBridge';
 import { CaptureSurface } from './CaptureSurface';
 import { EntryAvatar } from './KindIcon';
 import { SearchableOptionSelect } from './SearchablePickers';
+
+export const FLOATING_ARROW_SHAPES: Array<{
+  id: FloatingArrowShape;
+  label: string;
+  desc: string;
+}> = [
+  { id: 'tab', label: 'Edge Tab', desc: 'Docked curved tab' },
+  { id: 'pill', label: 'Pill', desc: 'Floating capsule' },
+  { id: 'circle', label: 'Circle', desc: 'Compact orb' },
+  { id: 'bookmark', label: 'Ribbon', desc: 'Sharp bookmark flag' },
+  { id: 'chevron', label: 'Minimal', desc: 'Borderless arrow' },
+];
+
+export const FLOATING_ARROW_SIZES: Array<{
+  id: FloatingArrowSize;
+  label: string;
+}> = [
+  { id: 'xs', label: 'XS' },
+  { id: 'sm', label: 'S' },
+  { id: 'md', label: 'M' },
+  { id: 'lg', label: 'L' },
+];
+
+export const FLOATING_ARROW_COLOR_SWATCHES = [
+  { hex: '#4F46E5', label: 'Indigo' },
+  { hex: '#DC2626', label: 'Crimson' },
+  { hex: '#059669', label: 'Emerald' },
+  { hex: '#D97706', label: 'Amber' },
+  { hex: '#0284C7', label: 'Azure' },
+  { hex: '#7C3AED', label: 'Violet' },
+  { hex: '#334155', label: 'Slate' },
+  { hex: '#0F172A', label: 'Obsidian' },
+];
+
+function getContrastInkForHex(hex: string): string {
+  const clean = hex.replace('#', '');
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+  return luminance > 170 ? '#0F172A' : '#FFFFFF';
+}
+
+export function getFloatingArrowHandleStyle(params: {
+  side: 'left' | 'right';
+  shape?: FloatingArrowShape;
+  size?: FloatingArrowSize;
+  color?: string;
+  opacity: number;
+}): {
+  className: string;
+  style: React.CSSProperties;
+  iconClassName: string;
+  safeOpacity: number;
+} {
+  const shape: FloatingArrowShape = params.shape ?? 'tab';
+  const size: FloatingArrowSize = params.size ?? 'md';
+  const customHex = sanitizeOverlayHexColor(params.color);
+  const rawOpacity = Number(params.opacity);
+  const safeOpacity = Math.max(0, Math.min(1, Number.isFinite(rawOpacity) ? rawOpacity : 0.9));
+
+  const dimByShapeSize: Record<FloatingArrowShape, Record<FloatingArrowSize, string>> = {
+    tab: {
+      xs: 'h-9 w-5',
+      sm: 'h-10 w-6',
+      md: 'h-12 w-7',
+      lg: 'h-16 w-9',
+    },
+    pill: {
+      xs: 'h-9 w-6',
+      sm: 'h-11 w-7',
+      md: 'h-13 w-8',
+      lg: 'h-16 w-10',
+    },
+    circle: {
+      xs: 'h-7 w-7',
+      sm: 'h-9 w-9',
+      md: 'h-11 w-11',
+      lg: 'h-14 w-14',
+    },
+    bookmark: {
+      xs: 'h-9 w-6',
+      sm: 'h-10 w-7',
+      md: 'h-12 w-8',
+      lg: 'h-16 w-10',
+    },
+    chevron: {
+      xs: 'h-8 w-6',
+      sm: 'h-10 w-7',
+      md: 'h-12 w-8',
+      lg: 'h-14 w-10',
+    },
+  };
+
+  const iconBySize: Record<FloatingArrowSize, string> = {
+    xs: 'h-3 w-3',
+    sm: 'h-3.5 w-3.5',
+    md: 'h-4 w-4',
+    lg: 'h-5 w-5',
+  };
+
+  const shapeClass = (() => {
+    if (shape === 'circle') {
+      return `rounded-full border shadow-md backdrop-blur-sm ${
+        params.side === 'right' ? 'right-1.5' : 'left-1.5'
+      }`;
+    }
+    if (shape === 'pill') {
+      return `rounded-full border shadow-md backdrop-blur-sm ${
+        params.side === 'right' ? 'right-1.5' : 'left-1.5'
+      }`;
+    }
+    if (shape === 'bookmark') {
+      return `border shadow-md backdrop-blur-sm ${
+        params.side === 'right'
+          ? 'right-0 rounded-l-sm border-r-0'
+          : 'left-0 rounded-r-sm border-l-0'
+      }`;
+    }
+    if (shape === 'chevron') {
+      return `bg-transparent border-transparent shadow-none ${
+        params.side === 'right' ? 'right-0.5' : 'left-0.5'
+      }`;
+    }
+    return `border shadow-md backdrop-blur-sm ${
+      params.side === 'right'
+        ? 'right-0 rounded-l-xl border-r-0'
+        : 'left-0 rounded-r-xl border-l-0'
+    }`;
+  })();
+
+  const colorClass =
+    shape === 'chevron'
+      ? customHex
+        ? ''
+        : 'text-[var(--accent)]'
+      : customHex
+        ? 'border-white/25'
+        : 'border-[var(--border)] bg-[var(--surface)] text-[var(--accent)]';
+
+  const stealthHoverClass = safeOpacity <= 0.04 ? 'hover:opacity-45' : '';
+
+  const style: React.CSSProperties = {
+    opacity: safeOpacity,
+  };
+
+  if (shape === 'bookmark') {
+    style.clipPath =
+      params.side === 'right'
+        ? 'polygon(22% 0%, 100% 0%, 100% 100%, 22% 100%, 0% 50%)'
+        : 'polygon(0% 0%, 78% 0%, 100% 50%, 78% 100%, 0% 100%)';
+  }
+
+  if (customHex) {
+    if (shape === 'chevron') {
+      style.color = customHex;
+      style.filter = 'drop-shadow(0 1px 3px rgba(0,0,0,0.45))';
+    } else {
+      style.backgroundColor = customHex;
+      style.color = getContrastInkForHex(customHex);
+      style.borderColor = 'rgba(255,255,255,0.28)';
+    }
+  } else if (shape === 'chevron') {
+    style.filter = 'drop-shadow(0 1px 3px rgba(0,0,0,0.35))';
+  }
+
+  return {
+    className: `flex items-center justify-center transition-all ${dimByShapeSize[shape][size]} ${shapeClass} ${colorClass} ${stealthHoverClass}`,
+    style,
+    iconClassName: shape === 'chevron' ? `${iconBySize[size]} scale-125 stroke-[2.5]` : iconBySize[size],
+    safeOpacity,
+  };
+}
 
 interface FloatingArrowOverlayProps {
   stories: Story[];
@@ -39,6 +215,9 @@ interface FloatingArrowOverlayProps {
   side: 'left' | 'right';
   yPercent: number;
   opacity: number;
+  shape?: FloatingArrowShape;
+  size?: FloatingArrowSize;
+  color?: string;
   compactMode: boolean;
   onUpdatePosition: (side: 'left' | 'right', yPercent: number) => void;
   onToggleCompact: () => void;
@@ -81,6 +260,9 @@ export function FloatingArrowOverlay({
   side,
   yPercent,
   opacity,
+  shape = 'tab',
+  size = 'md',
+  color = '',
   compactMode,
   onUpdatePosition,
   onToggleCompact,
@@ -174,6 +356,13 @@ export function FloatingArrowOverlay({
   const activeY = dragY ?? yPercent;
 
   if (!standaloneWindow && !expanded) {
+    const visuals = getFloatingArrowHandleStyle({
+      side: activeSide,
+      shape,
+      size,
+      color,
+      opacity,
+    });
     return (
       <button
         type="button"
@@ -181,21 +370,21 @@ export function FloatingArrowOverlay({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         style={{
+          ...visuals.style,
           top: `${activeY}%`,
-          opacity: opacity,
         }}
-        title="Quick Capture (drag vertically or across to dock on either edge)"
+        title={
+          visuals.safeOpacity <= 0.04
+            ? 'Quick Capture (stealth 0% visibility — tap or drag edge)'
+            : 'Quick Capture (drag vertically or across to dock on either edge)'
+        }
         aria-label="Open Quick Capture overlay"
-        className={`fixed z-40 -translate-y-1/2 flex h-12 w-7 items-center justify-center border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)] shadow-md backdrop-blur-sm transition-shadow hover:opacity-100 hover:shadow-lg touch-none select-none cursor-grab active:cursor-grabbing ${
-          activeSide === 'right'
-            ? 'right-0 rounded-l-xl border-r-0'
-            : 'left-0 rounded-r-xl border-l-0'
-        }`}
+        className={`fixed z-40 -translate-y-1/2 hover:shadow-lg touch-none select-none cursor-grab active:cursor-grabbing ${visuals.className}`}
       >
         {activeSide === 'right' ? (
-          <ChevronLeft className="h-4 w-4" />
+          <ChevronLeft className={visuals.iconClassName} />
         ) : (
-          <ChevronRight className="h-4 w-4" />
+          <ChevronRight className={visuals.iconClassName} />
         )}
       </button>
     );

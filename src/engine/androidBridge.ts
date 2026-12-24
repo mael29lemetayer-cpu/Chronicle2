@@ -5,6 +5,12 @@
  */
 
 export type OverlaySide = 'left' | 'right';
+export type OverlayShape = 'tab' | 'pill' | 'circle' | 'bookmark' | 'chevron';
+export type OverlaySize = 'xs' | 'sm' | 'md' | 'lg';
+
+const VALID_SHAPES = new Set<OverlayShape>(['tab', 'pill', 'circle', 'bookmark', 'chevron']);
+const VALID_SIZES = new Set<OverlaySize>(['xs', 'sm', 'md', 'lg']);
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 export interface AndroidOverlayConfig {
   enabled: boolean;
@@ -12,6 +18,9 @@ export interface AndroidOverlayConfig {
   yPercent: number;
   opacity: number;
   compact: boolean;
+  shape?: OverlayShape;
+  size?: OverlaySize;
+  color?: string;
 }
 
 export interface ChronicleAndroidBridge {
@@ -28,6 +37,11 @@ export interface ChronicleAndroidBridge {
     yPercent: number,
     opacity: number,
     compact: boolean,
+  ) => void;
+  updateOverlayStyle?: (
+    shape: string,
+    size: string,
+    color: string,
   ) => void;
   openMainApp?: (route?: string, entryId?: string) => void;
   collapseOverlay?: () => void;
@@ -61,16 +75,37 @@ export function isOverlayWindowMode(search: string): boolean {
   return parseLaunchParams(search).isOverlayWindow;
 }
 
-export function clampOverlayConfig(config: AndroidOverlayConfig): AndroidOverlayConfig {
+export function sanitizeOverlayHexColor(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!HEX_COLOR_RE.test(trimmed)) return '';
+  if (trimmed.length === 4) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return trimmed.toUpperCase();
+}
+
+export function clampOverlayConfig(config: AndroidOverlayConfig): Required<AndroidOverlayConfig> {
   const side: OverlaySide = config.side === 'left' ? 'left' : 'right';
-  const yPercent = Math.max(10, Math.min(88, Math.round(Number(config.yPercent) || 50)));
-  const opacity = Math.max(0.3, Math.min(1, Number(config.opacity) || 0.9));
+  const rawY = Number(config.yPercent);
+  const yPercent = Math.max(10, Math.min(88, Math.round(Number.isFinite(rawY) ? rawY : 50)));
+  const rawOpacity = Number(config.opacity);
+  const opacity = Math.max(0, Math.min(1, Number.isFinite(rawOpacity) ? rawOpacity : 0.9));
+  const shape: OverlayShape =
+    config.shape && VALID_SHAPES.has(config.shape) ? config.shape : 'tab';
+  const size: OverlaySize =
+    config.size && VALID_SIZES.has(config.size) ? config.size : 'md';
+  const color = sanitizeOverlayHexColor(config.color);
   return {
     enabled: Boolean(config.enabled),
     side,
     yPercent,
     opacity: Number(opacity.toFixed(2)),
     compact: Boolean(config.compact),
+    shape,
+    size,
+    color,
   };
 }
 
@@ -147,6 +182,9 @@ export function syncOverlayConfigToAndroid(
       safe.opacity,
       safe.compact,
     );
+    if (typeof bridge.updateOverlayStyle === 'function') {
+      bridge.updateOverlayStyle(safe.shape, safe.size, safe.color);
+    }
     return true;
   } catch {
     return false;

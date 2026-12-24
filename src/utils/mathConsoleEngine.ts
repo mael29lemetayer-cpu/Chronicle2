@@ -11,6 +11,9 @@ import type {
   CompiledStoryIndex,
   Entry,
   EntrySnapshot,
+  FolioDimensionSpec,
+  FolioWidget,
+  FolioWidgetType,
   InboxProposal,
   Kind,
   KindField,
@@ -20,6 +23,7 @@ import type {
   Story,
   UnitNumber,
 } from '../types/chronicle';
+import { buildDefaultLedgerColumns, DEFAULT_SCHEMA_QUERY } from './folioEngine';
 import {
   createId,
   formatReference,
@@ -202,6 +206,17 @@ export type ConsoleResult =
       subtitle: string;
       proposal: InboxProposal;
       compileErrors: string[];
+      touchedEntryIds: string[];
+    }
+  | {
+      kind: 'folio_draft';
+      title: string;
+      subtitle: string;
+      boardName: string;
+      createBoardOnly?: boolean;
+      boardDescription?: string;
+      widget?: FolioWidget;
+      previewSummary: string[];
       touchedEntryIds: string[];
     }
   | {
@@ -925,6 +940,10 @@ export function evaluateConsoleInput(rawInput: string, ctx: ConsoleContext): Con
       touchedEntryIds: [],
     };
   }
+
+  // 1b-folio. Direct Folio Creation Commands (Boards, Charts, Ledgers, Notes)
+  const folioDraft = tryParseFolioCommand(trimmed, ctx, chapter);
+  if (folioDraft) return folioDraft;
 
   // 1c. Common / Shared Links & Bridges Between Two or More Entries
   const commonMatch =
@@ -2368,6 +2387,424 @@ function tryParseSvoRelationCommand(
   );
 }
 
+function resolveFolioDimensionFromText(
+  raw: string,
+  ctx: ConsoleContext,
+  kindIds: string[],
+): { spec: FolioDimensionSpec; label: string } | null {
+  const norm = normalizeName(raw.replace(/^["']|["']$/g, '').trim());
+  if (!norm) return null;
+  if (norm === 'kind' || norm === 'kinds' || norm === 'type' || norm === 'types' || norm === 'category') {
+    return { spec: { type: 'kind' }, label: 'Kind' };
+  }
+  if (norm === 'status' || norm === 'state') {
+    return { spec: { type: 'status' }, label: 'Status' };
+  }
+  if (
+    norm === 'chapter' ||
+    norm === 'chapters' ||
+    norm === 'debut' ||
+    norm === 'first chapter' ||
+    norm === 'introduced' ||
+    norm === 'arc' ||
+    norm === 'arcs' ||
+    norm === normalizeName(ctx.story.vocabulary.unitSingular) ||
+    norm === normalizeName(ctx.story.vocabulary.unitPlural)
+  ) {
+    return {
+      spec: { type: 'first_seen_arc' },
+      label: norm === 'arc' || norm === 'arcs' ? 'Arc' : `First ${ctx.story.vocabulary.unitSingular} / Arc`,
+    };
+  }
+
+  // Prioritize fields belonging to matched kinds, then search all story kinds
+  const prioritizedKinds =
+    kindIds.length > 0
+      ? [
+          ...ctx.kinds.filter((k) => kindIds.includes(k.id)),
+          ...ctx.kinds.filter((k) => !kindIds.includes(k.id)),
+        ]
+      : ctx.kinds;
+
+  for (const k of prioritizedKinds) {
+    const field = k.fields.find(
+      (f) =>
+        !f.archived &&
+        (normalizeName(f.label) === norm ||
+          normalizeName(f.id) === norm ||
+          normalizeName(f.label).includes(norm)),
+    );
+    if (field) {
+      return {
+        spec: { type: 'field', fieldId: field.id },
+        label: field.label,
+      };
+    }
+  }
+
+  const rel = ctx.relationTypes.find(
+    (r) =>
+      normalizeName(r.name) === norm ||
+      normalizeName(r.reverseName) === norm ||
+      r.phrases.some((p) => normalizeName(p) === norm),
+  );
+  if (rel) {
+    return {
+      spec: { type: 'relation', relationTypeId: rel.id, direction: 'out' },
+      label: rel.name,
+    };
+  }
+  return null;
+}
+
+function pickDefaultFolioDimension(
+  ctx: ConsoleContext,
+  kindIds: string[],
+): { spec: FolioDimensionSpec; label: string } {
+  if (kindIds.length === 1) {
+    const kind = ctx.kinds.find((k) => k.id === kindIds[0]);
+    if (kind?.statusFieldId) {
+      return { spec: { type: 'status' }, label: 'Status' };
+    }
+    const firstChoiceField = kind?.fields.find(
+      (f) => !f.archived && (f.type === 'choice' || f.type === 'text'),
+    );
+    if (firstChoiceField) {
+      return {
+        spec: { type: 'field', fieldId: firstChoiceField.id },
+        label: firstChoiceField.label,
+      };
+    }
+  }
+  return { spec: { type: 'kind' }, label: 'Kind' };
+}
+
+function normalizeFolioWidgetType(raw: string): FolioWidgetType | null {
+  const token = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (token === 'pie' || token === 'pie chart') return 'pie';
+  if (token === 'donut' || token === 'doughnut' || token === 'donut chart') return 'donut';
+  if (token === 'bar' || token === 'bar chart' || token === 'bars' || token === 'column') return 'bar';
+  if (token === 'hbar' || token === 'horizontal bar' || token === 'horizontal bar chart') return 'hbar';
+  if (token === 'ledger' || token === 'table' || token === 'sheet' || token === 'list') return 'ledger';
+  if (token === 'evolution' || token === 'growth' || token === 'trend' || token === 'line' || token === 'line chart') return 'evolution';
+  if (token === 'matrix' || token === 'crosstab' || token === 'heatmap' || token === 'grid') return 'matrix';
+  if (token === 'kpi' || token === 'metric' || token === 'stat' || token === 'counter' || token === 'card') return 'kpi';
+  if (token === 'leaderboard' || token === 'ranking' || token === 'top' || token === 'rank') return 'leaderboard';
+  if (token === 'note' || token === 'memo' || token === 'text') return 'note';
+  return null;
+}
+
+const FOLIO_WIDGET_TYPE_LABELS: Record<FolioWidgetType, string> = {
+  pie: 'Pie Chart',
+  donut: 'Donut Chart',
+  bar: 'Bar Chart',
+  hbar: 'Horizontal Bar Chart',
+  ledger: 'Ledger Table',
+  evolution: 'Evolution Line Chart',
+  matrix: 'Cross-Tab Matrix',
+  kpi: 'KPI Stat Card',
+  leaderboard: 'Leaderboard',
+  note: 'Editorial Note',
+};
+
+function tryParseFolioCommand(
+  trimmed: string,
+  ctx: ConsoleContext,
+  _chapter: UnitNumber,
+): ConsoleResult | null {
+  // 1) Create Folio Board: `folio board "Name"` / `create folio board "Name" - "Desc"`
+  const boardMatch = trimmed.match(
+    /^(?:(?:create|new|add|make)\s+)?folio\s+board\s+(.+)$/i,
+  );
+  if (boardMatch) {
+    let rest = boardMatch[1].trim();
+    let description = 'Created from Chronicle Math Console';
+    const descSplit = rest.match(/^["'](.+?)["']\s*(?:[-–—:]\s*["']?(.+?)["']?)?$/);
+    let boardName = rest.replace(/^["']|["']$/g, '').trim();
+    if (descSplit) {
+      boardName = descSplit[1].trim();
+      if (descSplit[2]?.trim()) description = descSplit[2].trim();
+    } else if (rest.includes(':')) {
+      const idx = rest.indexOf(':');
+      boardName = rest.slice(0, idx).replace(/^["']|["']$/g, '').trim();
+      const after = rest.slice(idx + 1).replace(/^["']|["']$/g, '').trim();
+      if (after) description = after;
+    }
+    if (!boardName) return null;
+    return {
+      kind: 'folio_draft',
+      title: `Create Folio Board: ${boardName}`,
+      subtitle: 'Ready to add a new custom dashboard board in Folio.',
+      boardName,
+      createBoardOnly: true,
+      boardDescription: description,
+      previewSummary: [`Board: ${boardName}`, `Description: ${description}`],
+      touchedEntryIds: [],
+    };
+  }
+
+  // Extract optional trailing `in board "X"` / `to board "X"` clause
+  let body = trimmed;
+  let boardName = 'Console Folio';
+  const boardClause = body.match(/\s+(?:in|to|on)\s+board\s+["']?([^"']+?)["']?$/i);
+  if (boardClause) {
+    boardName = boardClause[1].trim() || 'Console Folio';
+    body = body.slice(0, boardClause.index).trim();
+  }
+
+  // Extract optional `named "Title"` / `titled "Title"` clause
+  let customTitle = '';
+  const titleClause = body.match(/\s+(?:named|titled|title)\s+["']([^"']+?)["']$/i);
+  if (titleClause) {
+    customTitle = titleClause[1].trim();
+    body = body.slice(0, titleClause.index).trim();
+  }
+
+  // 2) Folio Note: `folio note "Title" "Body"` or `folio note "Body"` or `create folio note ...`
+  const noteMatch =
+    body.match(/^(?:(?:create|new|add|make)\s+)?folio\s+note\s+(.+)$/i) ??
+    body.match(/^(?:create|new|add|make)\s+(?:a\s+)?note\s+(.+?)\s+(?:to|in)\s+folio$/i);
+  if (noteMatch) {
+    const rawNote = noteMatch[1].trim();
+    const twoQuoted = rawNote.match(/^["']([^"']+)["']\s+["']([\s\S]+)["']$/);
+    let noteTitle = customTitle || 'Console Note';
+    let noteText = rawNote.replace(/^["']|["']$/g, '').trim();
+    if (twoQuoted) {
+      noteTitle = customTitle || twoQuoted[1].trim();
+      noteText = twoQuoted[2].trim();
+    } else if (rawNote.includes(':')) {
+      const idx = rawNote.indexOf(':');
+      const maybeTitle = rawNote.slice(0, idx).replace(/^["']|["']$/g, '').trim();
+      const maybeBody = rawNote.slice(idx + 1).replace(/^["']|["']$/g, '').trim();
+      if (maybeTitle && maybeBody) {
+        noteTitle = customTitle || maybeTitle;
+        noteText = maybeBody;
+      }
+    }
+    const widget: FolioWidget = {
+      id: createId('fw'),
+      type: 'note',
+      title: noteTitle,
+      width: 'half',
+      query: { ...DEFAULT_SCHEMA_QUERY },
+      noteText,
+    };
+    return {
+      kind: 'folio_draft',
+      title: `Folio Note: ${noteTitle}`,
+      subtitle: `Target board: ${boardName}`,
+      boardName,
+      widget,
+      previewSummary: [
+        'Type: Editorial Note',
+        `Board: ${boardName}`,
+        `Text: ${noteText.slice(0, 90)}${noteText.length > 90 ? '…' : ''}`,
+      ],
+      touchedEntryIds: [],
+    };
+  }
+
+  // 3) Folio Widget / Chart / Ledger commands
+  // Supports:
+  //   - `folio pie [of Characters] [by Status]`
+  //   - `create pie chart of Characters by Status [in folio]`
+  //   - `make a bar chart by kind`
+  //   - `add ledger of Locations to folio`
+  let widgetTypeRaw = '';
+  let clause = '';
+
+  const explicitFolio = body.match(
+    /^(?:(?:create|new|add|make|build)\s+)?folio\s+(horizontal\s+bar|pie|donut|doughnut|bar|hbar|ledger|table|evolution|growth|trend|line|matrix|crosstab|kpi|metric|leaderboard|ranking)(?:\s+(?:chart|graph|widget|card|table))?(?:\s+(.+))?$/i,
+  );
+  if (explicitFolio) {
+    widgetTypeRaw = explicitFolio[1];
+    clause = (explicitFolio[2] ?? '').trim();
+  } else {
+    const naturalChart = body.match(
+      /^(?:create|new|add|make|build)\s+(?:a\s+)?(?:folio\s+)?(horizontal\s+bar|pie|donut|doughnut|bar|hbar|ledger|table|evolution|matrix|kpi|leaderboard)\s*(?:chart|graph|widget|card|table)?(?:\s+(.+?))?(?:\s+(?:to|in|for)\s+folio)?$/i,
+    );
+    if (!naturalChart) return null;
+    // Require either explicit "chart/graph/widget/folio" or a clearly Folio-only widget keyword
+    const hasSignal =
+      /\b(?:folio|chart|graph|widget|ledger|donut|doughnut|hbar|kpi|leaderboard|matrix|evolution)\b/i.test(
+        body,
+      );
+    if (!hasSignal) return null;
+    widgetTypeRaw = naturalChart[1];
+    clause = (naturalChart[2] ?? '').trim();
+  }
+
+  const widgetType = normalizeFolioWidgetType(widgetTypeRaw);
+  if (!widgetType || widgetType === 'note') return null;
+
+  // Strip trailing "to folio" / "in folio" if still present
+  clause = clause.replace(/\s+(?:to|in|for)\s+folio$/i, '').trim();
+
+  // Parse optional `of <kind>` and `by <dim1> [and <dim2>]`
+  let kindFilterRaw = '';
+  let groupRaw = '';
+  let secondGroupRaw = '';
+
+  const bySplit = clause.match(/^(.*?)\bby\s+(.+)$/i);
+  if (bySplit) {
+    kindFilterRaw = bySplit[1].replace(/^(?:of|for)\s+/i, '').trim();
+    const dimPart = bySplit[2].trim();
+    const multiDim = dimPart.match(/^(.+?)\s+(?:and|vs|x|×)\s+(.+)$/i);
+    if (multiDim && (widgetType === 'matrix' || widgetType === 'bar' || widgetType === 'hbar')) {
+      groupRaw = multiDim[1].trim();
+      secondGroupRaw = multiDim[2].trim();
+    } else {
+      groupRaw = dimPart;
+    }
+  } else {
+    kindFilterRaw = clause.replace(/^(?:of|for)\s+/i, '').trim();
+  }
+
+  // Resolve Kind filter if specified
+  const matchedKinds: Kind[] = [];
+  if (kindFilterRaw && !/^(?:all|all entries|entries|everything|story)$/i.test(kindFilterRaw)) {
+    const tokens = kindFilterRaw.split(/\s*,\s*|\s+and\s+/i).map((t) => t.trim()).filter(Boolean);
+    for (const tok of tokens) {
+      const nTok = normalizeName(tok);
+      const found = ctx.kinds.find(
+        (k) =>
+          normalizeName(k.name) === nTok ||
+          normalizeName(k.plural) === nTok ||
+          normalizeName(k.name).startsWith(nTok) ||
+          normalizeName(k.plural).startsWith(nTok),
+      );
+      if (found && !matchedKinds.some((x) => x.id === found.id)) {
+        matchedKinds.push(found);
+      }
+    }
+  }
+  const kindIds = matchedKinds.map((k) => k.id);
+  const scopeLabel =
+    matchedKinds.length > 0 ? matchedKinds.map((k) => k.plural).join(' & ') : 'All Entries';
+
+  const primaryDim =
+    (groupRaw ? resolveFolioDimensionFromText(groupRaw, ctx, kindIds) : null) ??
+    pickDefaultFolioDimension(ctx, kindIds);
+  const secondaryDim = secondGroupRaw
+    ? resolveFolioDimensionFromText(secondGroupRaw, ctx, kindIds)
+    : widgetType === 'matrix'
+      ? primaryDim.spec.type === 'kind'
+        ? { spec: { type: 'status' } as FolioDimensionSpec, label: 'Status' }
+        : { spec: { type: 'kind' } as FolioDimensionSpec, label: 'Kind' }
+      : null;
+
+  const autoTitle = (() => {
+    if (customTitle) return customTitle;
+    if (widgetType === 'ledger') return `${scopeLabel} Ledger`;
+    if (widgetType === 'evolution') return `${scopeLabel} Growth Over Time`;
+    if (widgetType === 'kpi') return `${scopeLabel} Count`;
+    if (widgetType === 'leaderboard') return `Top Connected ${scopeLabel}`;
+    if (widgetType === 'matrix') {
+      return `${scopeLabel}: ${primaryDim.label} × ${secondaryDim?.label ?? 'Status'}`;
+    }
+    return `${scopeLabel} by ${primaryDim.label}`;
+  })();
+
+  const baseQuery = {
+    ...DEFAULT_SCHEMA_QUERY,
+    kindIds,
+  };
+
+  let widget: FolioWidget;
+  if (widgetType === 'ledger') {
+    widget = {
+      id: createId('fw'),
+      type: 'ledger',
+      title: autoTitle,
+      subtitle: `Created from Console: "${trimmed}"`,
+      width: 'full',
+      query: baseQuery,
+      ledgerColumns: buildDefaultLedgerColumns(ctx.kinds, ctx.relationTypes, kindIds),
+      ledgerSortBy: 'col_degree',
+      ledgerSortDir: 'desc',
+      ledgerGroupBy: groupRaw ? primaryDim.spec : null,
+    };
+  } else if (widgetType === 'evolution') {
+    widget = {
+      id: createId('fw'),
+      type: 'evolution',
+      title: autoTitle,
+      subtitle: `Created from Console: "${trimmed}"`,
+      width: 'full',
+      query: baseQuery,
+      evolutionMode: 'cumulative_entries',
+    };
+  } else if (widgetType === 'leaderboard') {
+    widget = {
+      id: createId('fw'),
+      type: 'leaderboard',
+      title: autoTitle,
+      subtitle: `Created from Console: "${trimmed}"`,
+      width: 'half',
+      query: baseQuery,
+      metric: { type: 'degree' },
+      limit: 12,
+    };
+  } else if (widgetType === 'kpi') {
+    widget = {
+      id: createId('fw'),
+      type: 'kpi',
+      title: autoTitle,
+      subtitle: `Created from Console: "${trimmed}"`,
+      width: 'half',
+      query: baseQuery,
+      metric: { type: 'count' },
+    };
+  } else if (widgetType === 'matrix') {
+    widget = {
+      id: createId('fw'),
+      type: 'matrix',
+      title: autoTitle,
+      subtitle: `Created from Console: "${trimmed}"`,
+      width: 'full',
+      query: baseQuery,
+      groupBy: primaryDim.spec,
+      secondaryGroupBy: secondaryDim?.spec ?? { type: 'status' },
+      metric: { type: 'count' },
+    };
+  } else {
+    widget = {
+      id: createId('fw'),
+      type: widgetType,
+      title: autoTitle,
+      subtitle: `Created from Console: "${trimmed}"`,
+      width: widgetType === 'bar' || widgetType === 'hbar' ? 'full' : 'half',
+      query: baseQuery,
+      groupBy: primaryDim.spec,
+      ...(secondaryDim ? { secondaryGroupBy: secondaryDim.spec } : {}),
+      metric: { type: 'count' },
+      limit: 12,
+    };
+  }
+
+  const previewSummary: string[] = [
+    `Widget: ${FOLIO_WIDGET_TYPE_LABELS[widgetType]}`,
+    `Scope: ${scopeLabel}`,
+    `Board: ${boardName}`,
+  ];
+  if (widget.groupBy) {
+    previewSummary.push(`Grouped by: ${primaryDim.label}`);
+  }
+  if (secondaryDim) {
+    previewSummary.push(`Columns: ${secondaryDim.label}`);
+  }
+
+  return {
+    kind: 'folio_draft',
+    title: autoTitle,
+    subtitle: `Ready to add this ${FOLIO_WIDGET_TYPE_LABELS[widgetType].toLowerCase()} to Folio (${boardName}).`,
+    boardName,
+    widget,
+    previewSummary,
+    touchedEntryIds: [],
+  };
+}
+
 /**
  * Generates dynamic, story-grounded example queries & commands from real story entries/kinds.
  */
@@ -2376,6 +2813,13 @@ export function generateStoryExamplePrompts(ctx: ConsoleContext): string[] {
   const links = getActiveLinks(ctx.index, ctx.story.viewChapter);
   const ranked = computeGraphCentrality(snaps, links);
   const prompts: string[] = ['rank by centrality'];
+
+  const firstKind = ctx.kinds[0];
+  if (firstKind) {
+    prompts.push(`folio pie of ${firstKind.plural.toLowerCase()} by status`);
+  } else {
+    prompts.push('folio pie by kind');
+  }
 
   const top1 = ranked[0];
   const top2 = ranked[1];

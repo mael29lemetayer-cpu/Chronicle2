@@ -297,6 +297,60 @@ export function StudioAtlasSettingsSection({
               className="w-full accent-[var(--accent)] cursor-pointer"
             />
           </label>
+
+          <label className="block space-y-1">
+            <div className="flex items-center justify-between font-medium text-[var(--text)]">
+              <span>Territory Fill Transparency</span>
+              <span className="font-mono-code tabular-nums text-[var(--accent)]">
+                {Math.round((atlas.territoryFillOpacity ?? 0.22) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={atlas.territoryFillOpacity ?? 0.22}
+              onChange={(e) => patchAtlas({ territoryFillOpacity: Number(e.target.value) })}
+              className="w-full accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <div className="flex items-center justify-between font-medium text-[var(--text)]">
+              <span>Map Artwork Opacity</span>
+              <span className="font-mono-code tabular-nums text-[var(--accent)]">
+                {Math.round((atlas.mapImageOpacity ?? 1) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.1}
+              max={1}
+              step={0.02}
+              value={atlas.mapImageOpacity ?? 1}
+              onChange={(e) => patchAtlas({ mapImageOpacity: Number(e.target.value) })}
+              className="w-full accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+
+          <label className="block space-y-1 sm:col-span-2">
+            <div className="flex items-center justify-between font-medium text-[var(--text)]">
+              <span>Pins &amp; Labels Opacity</span>
+              <span className="font-mono-code tabular-nums text-[var(--accent)]">
+                {Math.round((atlas.pinOpacity ?? 1) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={atlas.pinOpacity ?? 1}
+              onChange={(e) => patchAtlas({ pinOpacity: Number(e.target.value) })}
+              className="w-full accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
         </div>
       </div>
     </StudioAccordionSection>

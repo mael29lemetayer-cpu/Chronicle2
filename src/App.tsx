@@ -1826,6 +1826,9 @@ export default function App() {
       yPercent: db.settings.floatingArrowYPercent,
       opacity: db.settings.floatingArrowOpacity,
       compact: db.settings.floatingArrowCompact,
+      shape: db.settings.floatingArrowShape,
+      size: db.settings.floatingArrowSize,
+      color: db.settings.floatingArrowColor,
     });
   }, [
     hydrated,
@@ -1834,6 +1837,9 @@ export default function App() {
     db.settings.floatingArrowYPercent,
     db.settings.floatingArrowOpacity,
     db.settings.floatingArrowCompact,
+    db.settings.floatingArrowShape,
+    db.settings.floatingArrowSize,
+    db.settings.floatingArrowColor,
   ]);
 
   // Apply theme class, custom/per-story accent color (with Dark/AMOLED contrast lift), and typography/density/corner tokens to <html>
@@ -3278,8 +3284,8 @@ export default function App() {
     [updateActiveStory],
   );
 
-  const handleOpenFolioWithWidget = useCallback(
-    (widget: FolioWidget, boardTitle?: string) => {
+  const handleAddFolioWidget = useCallback(
+    (widget: FolioWidget, boardTitle?: string, openAfter = true) => {
       const existingFolders = activeStory.folioFolders ?? [];
       const existingBoards = activeStory.folioBoards ?? [];
       const targetName = (boardTitle || 'Custom Insights').trim();
@@ -3303,7 +3309,7 @@ export default function App() {
           storyId: activeStory.id,
           folderId: null,
           name: targetName,
-          description: 'Created from Chronicle Explore',
+          description: 'Created from Chronicle Console',
           pinned: false,
           crossFilterEnabled: true,
           widgets: [widget],
@@ -3314,8 +3320,56 @@ export default function App() {
       }
       updateActiveStory({ folioFolders: existingFolders, folioBoards: nextBoards });
       setFolioBoardIdHint(targetBoardId);
-      navigateTo('folio');
-      showToast(`Added "${widget.title}" to Folio`);
+      if (openAfter) {
+        navigateTo('folio');
+      }
+      showToast(`Added "${widget.title}" to ${targetName}`);
+    },
+    [activeStory.folioFolders, activeStory.folioBoards, activeStory.id, updateActiveStory, navigateTo, showToast],
+  );
+
+  const handleOpenFolioWithWidget = useCallback(
+    (widget: FolioWidget, boardTitle?: string) => {
+      handleAddFolioWidget(widget, boardTitle, true);
+    },
+    [handleAddFolioWidget],
+  );
+
+  const handleCreateFolioBoard = useCallback(
+    (boardTitle: string, description?: string, openAfter = false) => {
+      const existingFolders = activeStory.folioFolders ?? [];
+      const existingBoards = activeStory.folioBoards ?? [];
+      const targetName = boardTitle.trim() || 'Console Board';
+      const existing = existingBoards.find(
+        (b) => b.name.toLowerCase() === targetName.toLowerCase(),
+      );
+      if (existing) {
+        setFolioBoardIdHint(existing.id);
+        if (openAfter) navigateTo('folio');
+        showToast(`Board "${existing.name}" already exists`);
+        return;
+      }
+      const now = Date.now();
+      const targetBoardId = createId('fb');
+      const created: FolioBoard = {
+        id: targetBoardId,
+        storyId: activeStory.id,
+        folderId: null,
+        name: targetName,
+        description: description?.trim() || 'Created from Chronicle Math Console',
+        pinned: false,
+        crossFilterEnabled: true,
+        widgets: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      updateActiveStory({
+        folioFolders: existingFolders,
+        folioBoards: [created, ...existingBoards],
+      });
+      setFolioBoardIdHint(targetBoardId);
+      if (openAfter) navigateTo('folio');
+      showToast(`Created Folio board "${targetName}"`);
     },
     [activeStory.folioFolders, activeStory.folioBoards, activeStory.id, updateActiveStory, navigateTo, showToast],
   );
@@ -4466,6 +4520,9 @@ export default function App() {
           side={db.settings.floatingArrowSide}
           yPercent={db.settings.floatingArrowYPercent}
           opacity={db.settings.floatingArrowOpacity}
+          shape={db.settings.floatingArrowShape}
+          size={db.settings.floatingArrowSize}
+          color={db.settings.floatingArrowColor}
           compactMode={db.settings.floatingArrowCompact}
           onUpdatePosition={(side, yPercent) =>
             setDb((prev) => ({
@@ -5621,6 +5678,77 @@ export default function App() {
                       }, 'Restored log statement');
                       showUndo('Restored log statement');
                     }}
+                    onBulkDeleteStatements={(statementIds, cascade) => {
+                      if (statementIds.length === 0) return;
+                      commitDb((prev) => {
+                        let next = prev;
+                        for (const stmtId of statementIds) {
+                          next = softDeleteStatement(next, stmtId, cascade);
+                        }
+                        const deletedMediaIds = new Set(
+                          next.logs
+                            .filter((l) => l.deletedAt !== null && l.op === 'PICTURE' && l.payload.mediaId)
+                            .map((l) => l.payload.mediaId!),
+                        );
+                        if (deletedMediaIds.size === 0) return next;
+                        const now = Date.now();
+                        return {
+                          ...next,
+                          media: next.media.map((m) =>
+                            deletedMediaIds.has(m.id) && m.deletedAt === null
+                              ? { ...m, deletedAt: now }
+                              : m,
+                          ),
+                        };
+                      }, `Deleted ${statementIds.length} log statements`);
+                      showUndo(
+                        `Moved ${statementIds.length} log ${statementIds.length === 1 ? 'statement' : 'statements'} to Bin`,
+                      );
+                    }}
+                    onBulkRestoreStatements={(statementIds) => {
+                      if (statementIds.length === 0) return;
+                      commitDb((prev) => {
+                        let next = prev;
+                        for (const stmtId of statementIds) {
+                          next = restoreSoftDeletedStatement(next, stmtId);
+                        }
+                        const idSet = new Set(statementIds);
+                        const restoredMediaIds = new Set(
+                          next.logs
+                            .filter((l) => idSet.has(l.statementId) && l.op === 'PICTURE' && l.payload.mediaId)
+                            .map((l) => l.payload.mediaId!),
+                        );
+                        if (restoredMediaIds.size === 0) return next;
+                        return {
+                          ...next,
+                          media: next.media.map((m) =>
+                            restoredMediaIds.has(m.id) ? { ...m, deletedAt: null } : m,
+                          ),
+                        };
+                      }, `Restored ${statementIds.length} log statements`);
+                      showUndo(
+                        `Restored ${statementIds.length} log ${statementIds.length === 1 ? 'statement' : 'statements'}`,
+                      );
+                    }}
+                    onBulkChangeChapter={(statementIds, nextChapter) => {
+                      if (statementIds.length === 0) return;
+                      const idSet = new Set(statementIds);
+                      const now = Date.now();
+                      commitDb(
+                        (prev) => ({
+                          ...prev,
+                          logs: prev.logs.map((l) =>
+                            idSet.has(l.statementId) && l.deletedAt === null
+                              ? { ...l, chapter: nextChapter, editedAt: now }
+                              : l,
+                          ),
+                        }),
+                        `Moved ${statementIds.length} log statements to ${activeStory.vocabulary.unitShort} ${nextChapter}`,
+                      );
+                      showUndo(
+                        `Moved ${statementIds.length} ${statementIds.length === 1 ? 'statement' : 'statements'} to ${activeStory.vocabulary.unitShort} ${nextChapter}`,
+                      );
+                    }}
                   onUndoBatch={(batchId) => {
                     commitDb((prev) => undoBatch(prev, batchId), 'Undid log batch');
                     showUndo('Undid log batch');
@@ -5786,6 +5914,8 @@ export default function App() {
                 }}
                 onUpdateSavedQueries={handleUpdateSavedConsoleQueries}
                 onOpenFolioWithWidget={handleOpenFolioWithWidget}
+                onAddFolioWidget={handleAddFolioWidget}
+                onCreateFolioBoard={handleCreateFolioBoard}
                 onOpenLibraryWithKind={handleOpenLibraryWithKind}
                 onOpenMindmapFocus={handleOpenMindmapFocus}
                 onNavigateFromConsole={(action) => {
@@ -6538,6 +6668,9 @@ export default function App() {
             side={db.settings.floatingArrowSide}
             yPercent={db.settings.floatingArrowYPercent}
             opacity={db.settings.floatingArrowOpacity}
+            shape={db.settings.floatingArrowShape}
+            size={db.settings.floatingArrowSize}
+            color={db.settings.floatingArrowColor}
             compactMode={db.settings.floatingArrowCompact}
             onUpdatePosition={(side, yPercent) =>
               setDb((prev) => ({

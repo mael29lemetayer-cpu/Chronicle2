@@ -381,12 +381,17 @@ export function CloudSyncModal({
               {/* Repo & Branch inputs */}
               <div className="space-y-2.5">
                 <div>
-                  <label
-                    htmlFor="gh-vault-repo"
-                    className="block text-[11px] font-semibold text-[var(--ink)] mb-1"
-                  >
-                    Private Repository
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="gh-vault-repo"
+                      className="block text-[11px] font-semibold text-[var(--ink)]"
+                    >
+                      Private Repository
+                    </label>
+                    <span className="text-[10.5px] text-[var(--ink-muted)]">
+                      Stores data in <code className="font-mono-code">chronicle/</code> (skips APK builds)
+                    </span>
+                  </div>
                   <input
                     id="gh-vault-repo"
                     type="text"
@@ -404,12 +409,23 @@ export function CloudSyncModal({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="gh-vault-token"
-                    className="block text-[11px] font-semibold text-[var(--ink)] mb-1"
-                  >
-                    Fine-Grained Access Token
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="gh-vault-token"
+                      className="block text-[11px] font-semibold text-[var(--ink)]"
+                    >
+                      Fine-Grained Access Token
+                    </label>
+                    <a
+                      href="https://github.com/settings/personal-access-tokens/new"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--accent)] hover:underline"
+                    >
+                      Get token on GitHub
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
                   <div className="relative">
                     <KeyRound className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]" />
                     <input

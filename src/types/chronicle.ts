@@ -305,10 +305,14 @@ export interface AtlasSettings {
   pinSizeScale?: number;
   /** Global multiplier for all pin & territory name labels (0.4..3.0, default 1) */
   labelSizeScale?: number;
-  /** Global default fill opacity for drawn territories (0..0.8, default 0.22) */
+  /** Global default fill opacity for drawn territories (0..1, default 0.22) */
   territoryFillOpacity?: number;
   /** Global border stroke width in px for drawn territories (0.5..10, default 2.5) */
   territoryBorderWidth?: number;
+  /** Global map artwork image opacity (0.1..1, default 1) */
+  mapImageOpacity?: number;
+  /** Global pin & marker opacity (0..1, default 1) */
+  pinOpacity?: number;
   /** Global visibility toggle for map labels (defaults to true) */
   showLabels?: boolean;
   showPortraitsOnPins?: boolean;
@@ -1185,6 +1189,9 @@ export interface MotionSettings {
   areas: MotionAreaToggles;
 }
 
+export type FloatingArrowShape = 'tab' | 'pill' | 'circle' | 'bookmark' | 'chevron';
+export type FloatingArrowSize = 'xs' | 'sm' | 'md' | 'lg';
+
 export interface AppSettings {
   theme: ThemeMode;
   accentColor?: string;
@@ -1204,6 +1211,9 @@ export interface AppSettings {
   floatingArrowYPercent: number;
   floatingArrowCompact: boolean;
   floatingArrowOpacity: number;
+  floatingArrowShape?: FloatingArrowShape;
+  floatingArrowSize?: FloatingArrowSize;
+  floatingArrowColor?: string;
   aiLastTestedAt: number | null;
   aiLastTestOk: boolean;
   /** Max pixel dimension for compressed portraits (default 512) */
