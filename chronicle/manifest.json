@@ -1,38 +1,38 @@
 {
   "version": 1,
-  "revision": 11,
-  "updatedAt": 1798152683374,
+  "revision": 12,
+  "updatedAt": 1798153854703,
   "deviceId": "dev_my24d9f1_7rmelj88",
   "activeStoryId": "story_my1rolox_jspi9xm",
-  "workspaceHash": "h_th10jy_p4t7ys_1pmh",
+  "workspaceHash": "h_1s4sv5l_1bkpt1w_1pmi",
   "stories": [
     {
       "storyId": "story_my1roln3_t9bbqbs",
       "title": "Lord of the Mysteries — Vol. 1: Clown",
       "contentHash": "h_w6tba3_u3b0l7_btyt",
       "deleted": false,
-      "updatedAt": 1798152683374
+      "updatedAt": 1798153854703
     },
     {
       "storyId": "story_my1roln4_qmdxwvq",
       "title": "Ashen Coast Campaign",
       "contentHash": "h_1kvxp3y_1r8w7zz_nta",
       "deleted": false,
-      "updatedAt": 1798152683374
+      "updatedAt": 1798153854703
     },
     {
       "storyId": "story_my1roloq_vlzb7jh",
       "title": "Magus of the Library",
       "contentHash": "h_j55f5s_21mquo_3n4p",
       "deleted": false,
-      "updatedAt": 1798152683374
+      "updatedAt": 1798153854703
     },
     {
       "storyId": "story_my1rolox_jspi9xm",
       "title": "Lord of the Mysteries — Book 1 (Complete)",
       "contentHash": "h_5z3v7d_1upsrlb_1ca9d",
       "deleted": false,
-      "updatedAt": 1798152683374
+      "updatedAt": 1798153854703
     }
   ],
   "mediaKeys": {}
