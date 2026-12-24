@@ -1,0 +1,307 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBoundedList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is map);
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidSyncMeta(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'activeStoryId', 'deviceId', 'syncRevision', 'storyCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'activeStoryId', 'deviceId', 'syncRevision', 'storyCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.activeStoryId)
+        && isValidId(data.deviceId)
+        && data.syncRevision is int
+        && data.syncRevision >= 1
+        && data.syncRevision <= 1000000000
+        && data.storyCount is int
+        && data.storyCount >= 0
+        && data.storyCount <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceState(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'activeStoryId', 'settings', 'userTemplates', 'userKindPresets', 'userRelationPresets', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'activeStoryId', 'settings', 'userTemplates', 'userKindPresets', 'userRelationPresets', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.activeStoryId)
+        && data.settings is map
+        && data.settings.size() <= 100
+        && isValidBoundedList(data.userTemplates, 50)
+        && isValidBoundedList(data.userKindPresets, 100)
+        && isValidBoundedList(data.userRelationPresets, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudStory(data, userId, storyId) {
+      return data.keys().hasAll([
+          'ownerId', 'storyId', 'title', 'story', 'kinds', 'relationTypes', 'storyMaps',
+          'layouts', 'media', 'contentHash', 'entryChunkCount', 'logChunkCount',
+          'noteChunkCount', 'deleted', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'storyId', 'title', 'story', 'kinds', 'relationTypes', 'storyMaps',
+          'layouts', 'media', 'contentHash', 'entryChunkCount', 'logChunkCount',
+          'noteChunkCount', 'deleted', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.storyId)
+        && data.storyId == storyId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.story is map
+        && data.story.size() <= 60
+        && isValidBoundedList(data.kinds, 200)
+        && isValidBoundedList(data.relationTypes, 200)
+        && isValidBoundedList(data.storyMaps, 100)
+        && isValidBoundedList(data.layouts, 5000)
+        && isValidBoundedList(data.media, 1000)
+        && data.contentHash is string
+        && data.contentHash.size() >= 1
+        && data.contentHash.size() <= 64
+        && data.contentHash.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.entryChunkCount is int
+        && data.entryChunkCount >= 0
+        && data.entryChunkCount <= 100
+        && data.logChunkCount is int
+        && data.logChunkCount >= 0
+        && data.logChunkCount <= 200
+        && data.noteChunkCount is int
+        && data.noteChunkCount >= 0
+        && data.noteChunkCount <= 100
+        && data.deleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudStoryChunk(data, userId, storyId, chunkId) {
+      return data.keys().hasAll([
+          'ownerId', 'storyId', 'chunkId', 'bucket', 'chunkIndex', 'items', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'storyId', 'chunkId', 'bucket', 'chunkIndex', 'items', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.storyId)
+        && data.storyId == storyId
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && data.bucket is string
+        && data.bucket.size() >= 4
+        && data.bucket.size() <= 16
+        && data.bucket in ['entries', 'logs', 'notes']
+        && data.chunkIndex is int
+        && data.chunkIndex >= 0
+        && data.chunkIndex <= 200
+        && data.chunkId == data.bucket + '_' + string(data.chunkIndex)
+        && isValidBoundedList(data.items, 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Master Gate helper for story subcollections
+    function ownsParentStory(userId, storyId) {
+      let parentPath = /databases/$(database)/documents/users/$(userId)/stories/$(storyId);
+      return exists(parentPath) && get(parentPath).data.ownerId == request.auth.uid;
+    }
+
+    // =========================================================================
+    // Collection 1: /users/{userId}/private/syncMeta
+    // =========================================================================
+    match /users/{userId}/private/syncMeta {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidSyncMeta(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidSyncMeta(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().syncRevision >= existing().syncRevision
+        && incoming().syncRevision <= existing().syncRevision + 10
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'activeStoryId', 'deviceId', 'syncRevision', 'storyCount', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+    }
+
+    // =========================================================================
+    // Collection 2: /users/{userId}/private/workspace
+    // =========================================================================
+    match /users/{userId}/private/workspace {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidWorkspaceState(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidWorkspaceState(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'activeStoryId', 'settings', 'userTemplates', 'userKindPresets', 'userRelationPresets', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+    }
+
+    // =========================================================================
+    // Collection 3: /users/{userId}/stories/{storyId}
+    // =========================================================================
+    match /users/{userId}/stories/{storyId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(storyId);
+
+      allow list: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(storyId)
+        && isValidCloudStory(incoming(), userId, storyId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(storyId)
+        && isValidCloudStory(incoming(), userId, storyId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Sync story content & manifest
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'story', 'kinds', 'relationTypes', 'storyMaps', 'layouts',
+            'media', 'contentHash', 'entryChunkCount', 'logChunkCount',
+            'noteChunkCount', 'deleted', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(storyId);
+
+      // =======================================================================
+      // Collection 4: /users/{userId}/stories/{storyId}/chunks/{chunkId}
+      // =======================================================================
+      match /chunks/{chunkId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(storyId)
+          && isValidId(chunkId)
+          && ownsParentStory(userId, storyId);
+
+        allow list: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(storyId)
+          && resource.data.ownerId == request.auth.uid
+          && resource.data.storyId == storyId
+          && ownsParentStory(userId, storyId);
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(storyId)
+          && isValidId(chunkId)
+          && isValidCloudStoryChunk(incoming(), userId, storyId, chunkId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsParentStory(userId, storyId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(storyId)
+          && isValidId(chunkId)
+          && isValidCloudStoryChunk(incoming(), userId, storyId, chunkId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().storyId == existing().storyId
+          && incoming().chunkId == existing().chunkId
+          && incoming().bucket == existing().bucket
+          && incoming().chunkIndex == existing().chunkIndex
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt'])
+          && ownsParentStory(userId, storyId);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(storyId)
+          && isValidId(chunkId)
+          && ownsParentStory(userId, storyId);
+      }
+    }
+  }
+}

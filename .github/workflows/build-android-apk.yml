@@ -1,0 +1,86 @@
+name: Build Chronicle Android APK (Free)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Chronicle Web App
+        run: |
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then
+              npm ci
+            else
+              npm install --no-audit --no-fund
+            fi
+            npm run build
+            rm -rf dist/assets/aistudio
+            rm -rf android-shell/app/src/main/assets/web
+            mkdir -p android-shell/app/src/main/assets/web
+            cp -r dist/* android-shell/app/src/main/assets/web/
+          fi
+
+      - name: Verify web bundle exists for offline Android WebView
+        run: |
+          if [ ! -f android-shell/app/src/main/assets/web/index.html ]; then
+            echo "Missing android-shell/app/src/main/assets/web/index.html"
+            exit 1
+          fi
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Android APK
+        working-directory: android-shell
+        run: gradle assembleDebug --no-daemon
+
+      - name: Prepare Chronicle-Android.apk
+        run: |
+          cp android-shell/app/build/outputs/apk/debug/app-debug.apk Chronicle-Android.apk
+
+      - name: Upload Chronicle APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chronicle-Android-apk
+          path: Chronicle-Android.apk
+          retention-days: 30
+
+      - name: Publish direct-download APK to GitHub Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          NOTES="Automated Android build of Chronicle with offline WebView and system-wide Floating Quick-Capture Arrow. Tap Chronicle-Android.apk on your phone to install, then grant 'Display over other apps' in Studio -> Appearance."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Chronicle-Android.apk --clobber
+            gh release edit "$TAG" --title "Chronicle Android (Latest)" --notes "$NOTES"
+          else
+            gh release create "$TAG" Chronicle-Android.apk --title "Chronicle Android (Latest)" --notes "$NOTES"
+          fi
+

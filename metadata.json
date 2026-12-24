@@ -1,0 +1,6 @@
+{
+  "name": "Chronicle",
+  "description": "A spoiler-safe, chapter-aware story wiki with customisable kinds, formula capture, relationship mindmap, event chart, and evidence-anchored AI chapter dump.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

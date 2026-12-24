@@ -1,0 +1,544 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Fraunces', Georgia, serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Refined Warm Editorial Paper Light Theme */
+    --canvas: #F6F4EF;
+    --canvas-bg: #F6F4EF;
+    --surface: #FFFFFF;
+    --surface-subtle: #EFECE5;
+    --surface-2: #EFECE5;
+    --border: #E4DFD5;
+    --border-strong: #D5CEC0;
+    --ink: #181715;
+    --text: #181715;
+    --ink-muted: #625D55;
+    --muted: #625D55;
+    --accent: #3730A3;
+    --accent-hover: #2E278C;
+    --accent-soft: rgba(55, 48, 163, 0.09);
+    --success: #059669;
+    --warning: #D97706;
+    --danger: #DC2626;
+    --shadow-card: 0 1px 2px rgba(24, 23, 21, 0.04), 0 4px 12px -4px rgba(24, 23, 21, 0.04);
+    --shadow-elevated: 0 8px 24px -6px rgba(24, 23, 21, 0.12), 0 2px 6px -2px rgba(24, 23, 21, 0.06);
+  }
+
+  .theme-sepia {
+    /* Warm Archival Parchment Reading Theme */
+    --canvas: #F3EAD6;
+    --canvas-bg: #F3EAD6;
+    --surface: #FBF6E8;
+    --surface-subtle: #EAE0C8;
+    --surface-2: #EAE0C8;
+    --border: #DDD1B4;
+    --border-strong: #C9BA96;
+    --ink: #2C2419;
+    --text: #2C2419;
+    --ink-muted: #6B5B45;
+    --muted: #6B5B45;
+    --accent: #7C3D12;
+    --accent-hover: #642F0D;
+    --accent-soft: rgba(124, 61, 18, 0.11);
+    --success: #166534;
+    --warning: #B45309;
+    --danger: #B91C1C;
+    --shadow-card: 0 1px 2px rgba(44, 36, 25, 0.05), 0 4px 12px -4px rgba(44, 36, 25, 0.06);
+    --shadow-elevated: 0 8px 24px -6px rgba(44, 36, 25, 0.14), 0 2px 6px -2px rgba(44, 36, 25, 0.07);
+  }
+
+  .dark {
+    /* Refined Deep Slate Ink Dark Theme */
+    --canvas: #0B0F15;
+    --canvas-bg: #0B0F15;
+    --surface: #131922;
+    --surface-subtle: #1B2330;
+    --surface-2: #1B2330;
+    --border: #263040;
+    --border-strong: #344156;
+    --ink: #ECF1F8;
+    --text: #ECF1F8;
+    --ink-muted: #8E9BAE;
+    --muted: #8E9BAE;
+    --accent: #818CF8;
+    --accent-hover: #A5B4FC;
+    --accent-soft: rgba(129, 140, 248, 0.15);
+    --success: #34D399;
+    --warning: #FBBF24;
+    --danger: #F87171;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25), 0 6px 16px -6px rgba(0, 0, 0, 0.35);
+    --shadow-elevated: 0 12px 32px -8px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3);
+  }
+
+  .amoled {
+    --canvas: #000000;
+    --canvas-bg: #000000;
+    --surface: #0A0B0E;
+    --surface-subtle: #13151B;
+    --surface-2: #13151B;
+    --border: #20242E;
+    --border-strong: #2E3442;
+    --ink: #F4F5F7;
+    --text: #F4F5F7;
+    --ink-muted: #8D92A0;
+    --muted: #8D92A0;
+    --accent: #818CF8;
+    --accent-hover: #A5B4FC;
+    --accent-soft: rgba(129, 140, 248, 0.18);
+    --success: #34D399;
+    --warning: #FBBF24;
+    --danger: #F87171;
+    --shadow-card: none;
+    --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.8);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--canvas);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  .dark html,
+  html.dark {
+    letter-spacing: 0.005em;
+  }
+
+  body {
+    background-color: var(--canvas);
+    color: var(--ink);
+    margin: 0;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+    outline-offset: 1px;
+  }
+}
+
+/* Custom UI Corner Style presets (Sharp / Balanced / Soft) */
+[data-corners="sharp"] .rounded-3xl {
+  border-radius: 0.3rem !important;
+}
+[data-corners="sharp"] .rounded-2xl {
+  border-radius: 0.25rem !important;
+}
+[data-corners="sharp"] .rounded-xl {
+  border-radius: 0.2rem !important;
+}
+[data-corners="sharp"] .rounded-lg {
+  border-radius: 0.15rem !important;
+}
+[data-corners="sharp"] .rounded-md {
+  border-radius: 0.125rem !important;
+}
+[data-corners="soft"] .rounded-3xl {
+  border-radius: 1.75rem !important;
+}
+[data-corners="soft"] .rounded-2xl {
+  border-radius: 1.5rem !important;
+}
+[data-corners="soft"] .rounded-xl {
+  border-radius: 1.125rem !important;
+}
+[data-corners="soft"] .rounded-lg {
+  border-radius: 0.85rem !important;
+}
+[data-corners="soft"] .rounded-md {
+  border-radius: 0.65rem !important;
+}
+
+/* Custom Font Pairing presets */
+[data-font="modern"] {
+  --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+[data-font="mono"] {
+  --font-display: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --font-sans: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Compact UI Density preset */
+[data-density="compact"] {
+  font-size: 14.5px;
+}
+[data-density="compact"] main {
+  padding-top: 0.75rem;
+  padding-bottom: 1.25rem;
+}
+
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Clean custom range slider styling */
+input[type="range"].chronicle-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].chronicle-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+}
+
+input[type="range"].chronicle-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2.5px solid var(--surface);
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.28);
+  margin-top: -6px;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 150ms ease;
+}
+
+input[type="range"].chronicle-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-motion-ignore-system="true"]) *,
+  html:not([data-motion-ignore-system="true"]) *::before,
+  html:not([data-motion-ignore-system="true"]) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ============================================================================
+   Chronicle Motion & Feel Choreography System
+   Driven by CSS custom properties from src/utils/motionEngine.ts
+   ============================================================================ */
+:root {
+  --motion-fast: 140ms;
+  --motion-base: 220ms;
+  --motion-slow: 320ms;
+  --motion-spring: 290ms;
+  --motion-ease: cubic-bezier(0.2, 0, 0, 1);
+  --motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --motion-slide-px: 8px;
+  --motion-hover-lift: 2px;
+  --motion-press-scale: 0.98;
+  --motion-popover-scale: 0.965;
+  --motion-stagger-step: 18ms;
+  --motion-flow-cycle: 1650ms;
+  --motion-ripple-ms: 1150ms;
+}
+
+/* Hard-off mode: zero animations and transitions everywhere */
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* Smooth theme & story-accent cross-fade when switching stories or palettes */
+html:not([data-motion="off"]):not([data-motion-micro="off"]) body,
+html:not([data-motion="off"]):not([data-motion-micro="off"]) header,
+html:not([data-motion="off"]):not([data-motion-micro="off"]) aside {
+  transition:
+    background-color var(--motion-base) var(--motion-ease),
+    border-color var(--motion-base) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
+
+/* Directional Page & Sheet Entrances */
+@keyframes chronicle-page-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--motion-slide-px), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes chronicle-page-in-forward {
+  from {
+    opacity: 0;
+    transform: translate3d(var(--motion-slide-px), 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes chronicle-page-in-back {
+  from {
+    opacity: 0;
+    transform: translate3d(calc(var(--motion-slide-px) * -1), 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes chronicle-drawer-right-in {
+  from {
+    opacity: 0.6;
+    transform: translate3d(28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes chronicle-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes chronicle-modal-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--motion-slide-px), 0) scale(var(--motion-popover-scale));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes chronicle-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(var(--motion-popover-scale));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes chronicle-bloom-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(var(--motion-popover-scale));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes chronicle-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes chronicle-stagger-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, calc(var(--motion-slide-px) * 0.75), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes chronicle-flow-dash {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes chronicle-target-ripple {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.75);
+  }
+  70% {
+    opacity: 0.25;
+    transform: scale(2.15);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.45);
+  }
+}
+
+@keyframes chronicle-chapter-pop {
+  0% {
+    transform: scale(0.95);
+  }
+  55% {
+    transform: scale(1.05);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* Semantic Motion Utility Classes (auto-disabled when area toggle is off)
+   Use `backwards` (not `both`) on page wrappers so completed animations never leave
+   a transform containing block that clips or offsets `position: fixed` overlays. */
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-page-enter {
+  animation: chronicle-page-in var(--motion-base) var(--motion-ease-out) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-page-enter-forward {
+  animation: chronicle-page-in-forward var(--motion-base) var(--motion-ease-out) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-page-enter-back {
+  animation: chronicle-page-in-back var(--motion-base) var(--motion-ease-out) backwards;
+}
+/* Align desktop Peek drawer flush to the top edge while Atlas or Mindmap fullscreen covers the top bar */
+@media (min-width: 1024px) {
+  html[data-atlas-fullscreen="true"] .chronicle-peek-drawer,
+  html[data-mindmap-fullscreen="true"] .chronicle-peek-drawer {
+    top: 0 !important;
+  }
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-drawer-enter {
+  animation: chronicle-drawer-right-in var(--motion-spring) var(--motion-ease-out) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-backdrop-enter {
+  animation: chronicle-backdrop-in var(--motion-fast) var(--motion-ease) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-modal-enter {
+  animation: chronicle-modal-in var(--motion-spring) var(--motion-ease-spring) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-popover-enter {
+  animation: chronicle-popover-in var(--motion-fast) var(--motion-ease-out) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-bloom-enter {
+  animation: chronicle-bloom-up var(--motion-fast) var(--motion-ease-spring) backwards;
+}
+html:not([data-motion="off"]):not([data-motion-nav="off"]) .chronicle-toast-enter {
+  animation: chronicle-toast-in var(--motion-spring) var(--motion-ease-spring) backwards;
+}
+
+/* Tactile Press & Card Lift Micro-Interactions */
+html:not([data-motion="off"]):not([data-motion-micro="off"]) .chronicle-tactile {
+  transition:
+    transform var(--motion-fast) var(--motion-ease-spring),
+    background-color var(--motion-fast) var(--motion-ease),
+    border-color var(--motion-fast) var(--motion-ease),
+    box-shadow var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
+html:not([data-motion="off"]):not([data-motion-micro="off"]) .chronicle-tactile:active:not(:disabled) {
+  transform: scale(var(--motion-press-scale));
+}
+
+html:not([data-motion="off"]):not([data-motion-micro="off"]) .chronicle-card-lift {
+  transition:
+    transform var(--motion-fast) var(--motion-ease-out),
+    box-shadow var(--motion-fast) var(--motion-ease-out),
+    border-color var(--motion-fast) var(--motion-ease);
+}
+html:not([data-motion="off"]):not([data-motion-micro="off"]) .chronicle-card-lift:hover {
+  transform: translate3d(0, calc(var(--motion-hover-lift) * -1), 0);
+  box-shadow: var(--shadow-elevated);
+}
+html:not([data-motion="off"]):not([data-motion-micro="off"]) .chronicle-card-lift:active {
+  transform: scale(var(--motion-press-scale));
+}
+
+/* Subtle global press feedback on primary interactive buttons when micro-interactions are active */
+html:not([data-motion="off"]):not([data-motion-micro="off"]) button:not(:disabled):active {
+  transition: transform 90ms var(--motion-ease-out);
+}
+
+/* Ambient Motion Effects (Capped List Cascade, SVG Flow, Target Ripple, Chapter Pop) */
+html:not([data-motion="off"]):not([data-motion-ambient="off"]) .chronicle-stagger-item {
+  animation: chronicle-stagger-in var(--motion-base) var(--motion-ease-out) backwards;
+  animation-delay: calc(var(--stagger-i, 0) * var(--motion-stagger-step));
+}
+
+html:not([data-motion="off"]):not([data-motion-ambient="off"]) .chronicle-flow-line {
+  animation: chronicle-flow-dash var(--motion-flow-cycle) linear infinite;
+}
+
+html:not([data-motion="off"]):not([data-motion-ambient="off"]) .chronicle-target-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chronicle-target-ripple var(--motion-ripple-ms) var(--motion-ease-out) 2 both;
+}
+
+html:not([data-motion="off"]):not([data-motion-ambient="off"]) .chronicle-chapter-pop {
+  animation: chronicle-chapter-pop var(--motion-base) var(--motion-ease-spring);
+}
+
+/* Subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 113, 108, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 113, 108, 0.45);
+}

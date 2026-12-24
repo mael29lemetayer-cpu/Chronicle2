@@ -1,0 +1,297 @@
+{
+  "entities": {
+    "SyncMeta": {
+      "title": "SyncMeta",
+      "description": "Lightweight per-user cross-device sync cursor watched by real-time listeners.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "activeStoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently active story ID."
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Client device identifier that authored the latest revision."
+        },
+        "syncRevision": {
+          "type": "number",
+          "description": "Monotonic sync revision counter."
+        },
+        "storyCount": {
+          "type": "number",
+          "description": "Count of active non-deleted stories in cloud."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when sync metadata was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest sync."
+        }
+      },
+      "required": [
+        "ownerId",
+        "activeStoryId",
+        "deviceId",
+        "syncRevision",
+        "storyCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceState": {
+      "title": "WorkspaceState",
+      "description": "User-private global Chronicle settings and reusable presets.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "activeStoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently selected story ID."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Native AppSettings map (theme, motion, appearance, overlay preferences)."
+        },
+        "userTemplates": {
+          "type": "array",
+          "description": "Saved reusable story templates (bounded <= 50)."
+        },
+        "userKindPresets": {
+          "type": "array",
+          "description": "Saved reusable Kind presets (bounded <= 100)."
+        },
+        "userRelationPresets": {
+          "type": "array",
+          "description": "Saved reusable Relation presets (bounded <= 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest workspace settings update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "activeStoryId",
+        "settings",
+        "userTemplates",
+        "userKindPresets",
+        "userRelationPresets",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudStory": {
+      "title": "CloudStory",
+      "description": "Story metadata, schema definitions (kinds & relations), map overlays, layouts, and chunk manifest.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "storyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Story identifier matching document ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Display name of the story."
+        },
+        "story": {
+          "type": "object",
+          "description": "Native Story configuration map."
+        },
+        "kinds": {
+          "type": "array",
+          "description": "Native list of Kind definitions (bounded <= 200)."
+        },
+        "relationTypes": {
+          "type": "array",
+          "description": "Native list of RelationType definitions (bounded <= 200)."
+        },
+        "storyMaps": {
+          "type": "array",
+          "description": "Native list of StoryMap definitions without inline base64 blobs (bounded <= 100)."
+        },
+        "layouts": {
+          "type": "array",
+          "description": "Native list of saved mindmap LayoutPosition records (bounded <= 5000)."
+        },
+        "media": {
+          "type": "array",
+          "description": "Native list of MediaItem metadata without inline base64 blobs (bounded <= 1000)."
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic content digest used to skip redundant writes."
+        },
+        "entryChunkCount": {
+          "type": "number",
+          "description": "Number of entry subcollection chunks."
+        },
+        "logChunkCount": {
+          "type": "number",
+          "description": "Number of log subcollection chunks."
+        },
+        "noteChunkCount": {
+          "type": "number",
+          "description": "Number of note subcollection chunks."
+        },
+        "deleted": {
+          "type": "boolean",
+          "description": "Tombstone flag when a story is removed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud story was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest cloud story write."
+        }
+      },
+      "required": [
+        "ownerId",
+        "storyId",
+        "title",
+        "story",
+        "kinds",
+        "relationTypes",
+        "storyMaps",
+        "layouts",
+        "media",
+        "contentHash",
+        "entryChunkCount",
+        "logChunkCount",
+        "noteChunkCount",
+        "deleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudStoryChunk": {
+      "title": "CloudStoryChunk",
+      "description": "Bounded native list chunk for a story's entries, logs, or notes so large novels never exceed Firestore's 1MB doc cap.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "storyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent story ID."
+        },
+        "chunkId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Chunk document ID (e.g. entries_0, logs_0, notes_0)."
+        },
+        "bucket": {
+          "type": "string",
+          "enum": ["entries", "logs", "notes"],
+          "description": "Record bucket stored in this chunk."
+        },
+        "chunkIndex": {
+          "type": "number",
+          "description": "Zero-based index of this chunk within its bucket."
+        },
+        "items": {
+          "type": "array",
+          "description": "Native list of Entry, LogOp, or NoteItem maps (bounded <= 500)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when chunk was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest chunk update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "storyId",
+        "chunkId",
+        "bucket",
+        "chunkIndex",
+        "items",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/syncMeta": {
+      "schema": { "$ref": "#/entities/SyncMeta" },
+      "description": "Single tiny sync revision cursor per user for lightweight real-time cross-device sync."
+    },
+    "/users/{userId}/private/workspace": {
+      "schema": { "$ref": "#/entities/WorkspaceState" },
+      "description": "User's global settings and saved story/kind/relation presets."
+    },
+    "/users/{userId}/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/CloudStory" },
+      "description": "Per-story schema, configuration, maps metadata, and chunk manifest."
+    },
+    "/users/{userId}/stories/{storyId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CloudStoryChunk" },
+      "description": "Bounded native list chunks for entries, logs, and notes belonging to a story."
+    }
+  }
+}
