@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "revision": 27,
-  "updatedAt": 1798300691299,
+  "revision": 28,
+  "updatedAt": 1798300698627,
   "deviceId": "dev_mxza9xp7_vtfvz8i5",
   "activeStoryId": "story_my1rolox_jspi9xm",
   "workspaceHash": "h_8378kk_a0tg76_2ia9",
@@ -11,35 +11,35 @@
       "title": "Lord of the Mysteries — Vol. 1: Clown",
       "contentHash": "h_jggtee_1i0yhi4_btz1",
       "deleted": true,
-      "updatedAt": 1798300691299
+      "updatedAt": 1798300698627
     },
     {
       "storyId": "story_my1roln4_qmdxwvq",
       "title": "Ashen Coast Campaign",
       "contentHash": "h_1kiq5df_1wglqnm_nti",
       "deleted": true,
-      "updatedAt": 1798300691299
+      "updatedAt": 1798300698627
     },
     {
       "storyId": "story_my1roloq_vlzb7jh",
       "title": "Magus of the Library",
       "contentHash": "h_j55f5s_21mquo_3n4p",
       "deleted": false,
-      "updatedAt": 1798300691299
+      "updatedAt": 1798300698627
     },
     {
       "storyId": "story_my1rolox_jspi9xm",
       "title": "Lord of the Mysteries — Book 1 (Complete)",
-      "contentHash": "h_jlerrq_ya182d_1catn",
+      "contentHash": "h_dagbow_1glkjwd_1cax6",
       "deleted": false,
-      "updatedAt": 1798300691299
+      "updatedAt": 1798300698627
     },
     {
       "storyId": "story_my2yqbe4_tvgx8eu",
       "title": "Golden Kamuy",
       "contentHash": "h_1plv9wo_8kj2jp_bbaf",
       "deleted": false,
-      "updatedAt": 1798300691299
+      "updatedAt": 1798300698627
     }
   ],
   "mediaKeys": {}
