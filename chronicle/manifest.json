@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "revision": 36,
-  "updatedAt": 1798373639872,
+  "revision": 37,
+  "updatedAt": 1798381871007,
   "deviceId": "dev_mxza9xp7_vtfvz8i5",
   "activeStoryId": "story_my1rolox_jspi9xm",
   "workspaceHash": "h_9fiqfc_z7m6tg_2icw",
@@ -11,21 +11,21 @@
       "title": "Magus of the Library",
       "contentHash": "h_j55f5s_21mquo_3n4p",
       "deleted": false,
-      "updatedAt": 1798373639872
+      "updatedAt": 1798381871009
     },
     {
       "storyId": "story_my1rolox_jspi9xm",
       "title": "Lord of the Mysteries — Book 1 (Complete)",
-      "contentHash": "h_ejj1fv_aipsj4_1cax7",
+      "contentHash": "h_18z0gl2_vb6th0_1cb0s",
       "deleted": false,
-      "updatedAt": 1798373639872
+      "updatedAt": 1798381871009
     },
     {
       "storyId": "story_my2yqbe4_tvgx8eu",
       "title": "Golden Kamuy",
       "contentHash": "h_1plv9wo_8kj2jp_bbaf",
       "deleted": false,
-      "updatedAt": 1798373639872
+      "updatedAt": 1798381871009
     }
   ],
   "mediaKeys": {}
