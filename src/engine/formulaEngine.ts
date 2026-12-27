@@ -1183,6 +1183,26 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
     role?: string;
     note?: string;
   }> = [];
+  const batchUnlinkedKeys = new Set<string>();
+  const makeBatchLinkKey = (fromId: string, toId: string, relId: string, directed: boolean) => {
+    if (directed) return `${fromId}|${relId}|${toId}`;
+    const [a, b] = fromId < toId ? [fromId, toId] : [toId, fromId];
+    return `${a}|${relId}|${b}`;
+  };
+  const recordBatchUnlink = (fromId: string, toId: string, rel: RelationType) => {
+    const key = makeBatchLinkKey(fromId, toId, rel.id, rel.directed);
+    batchUnlinkedKeys.add(key);
+    for (let i = batchActiveLinks.length - 1; i >= 0; i--) {
+      const b = batchActiveLinks[i];
+      if (
+        b.relId === rel.id &&
+        ((b.fromId === fromId && b.toId === toId) ||
+          (!rel.directed && b.fromId === toId && b.toId === fromId))
+      ) {
+        batchActiveLinks.splice(i, 1);
+      }
+    }
+  };
   const batchAliases = new Set<string>(); // `${entryId}|${normAlias}`
   const batchRenames = new Map<string, Array<{ name: string; chapter: UnitNumber }>>();
 
@@ -1689,7 +1709,10 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
       ((l.fromId === fromRef.entryId && l.toId === toRef.entryId) ||
         (!rel.directed && l.fromId === toRef.entryId && l.toId === fromRef.entryId));
 
-    const existingActive = activeAtChapter.find(matchLink);
+    const linkKey = makeBatchLinkKey(fromRef.entryId, toRef.entryId, rel.id, rel.directed);
+    const existingActive = batchUnlinkedKeys.has(linkKey)
+      ? undefined
+      : activeAtChapter.find(matchLink);
     const batchActive = batchActiveLinks.find(
       (b) =>
         b.relId === rel.id &&
@@ -1953,6 +1976,7 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
       batchActive.certainty = certainty;
       batchActive.chapter = chapter;
     } else {
+      batchUnlinkedKeys.delete(linkKey);
       batchActiveLinks.push({
         fromId: fromRef.entryId,
         toId: toRef.entryId,
@@ -2641,6 +2665,7 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
             source: 'text',
             formulaText: chunk.raw,
           });
+          recordBatchUnlink(fromRef.entryId, toRef.entryId, resolvedRel.relation);
           canonicalText = `UNLINK(${formatReference(fromRef.kind.sigil, fromRef.name)}, ${quoteString(resolvedRel.relation.name)}, ${formatReference(toRef.kind.sigil, toRef.name)})`;
           plainPreview = `End link: ${fromRef.name} ${resolvedRel.relation.name} ${toRef.name}`;
           break;
@@ -2725,6 +2750,7 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
             source: 'text',
             formulaText: chunk.raw,
           });
+          recordBatchUnlink(a.entryId, b.entryId, roleRel);
           canonicalText = `${parsed.fnName}(${formatReference(a.kind.sigil, a.name)}, ${formatReference(b.kind.sigil, b.name)})`;
           plainPreview = `${a.name} ends ${roleRel.name} ${b.name}`;
           break;
@@ -2881,12 +2907,12 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
             op: 'QUOTE',
             entryId: ref.entryId,
             targetId: null,
-            payload: { text: posArgs[1].value, page: pageNum },
+            payload: { text: posArgs[1].value, page: pageNum, certainty },
             source: 'text',
             formulaText: chunk.raw,
           });
-          canonicalText = `QUOTE(${formatReference(ref.kind.sigil, ref.name)}, ${quoteString(posArgs[1].value)}${pageNum !== undefined ? `, page: ${pageNum}` : ''})`;
-          plainPreview = `Quote on ${ref.name}: "${posArgs[1].value}"`;
+          canonicalText = `${parsed.maybe ? 'MAYBE ' : ''}QUOTE(${formatReference(ref.kind.sigil, ref.name)}, ${quoteString(posArgs[1].value)}${pageNum !== undefined ? `, page: ${pageNum}` : ''})`;
+          plainPreview = `${parsed.maybe ? 'Maybe quote' : 'Quote'} on ${ref.name}: "${posArgs[1].value}"`;
           break;
         }
 
@@ -2910,12 +2936,12 @@ export function compileFormulas(input: string, ctx: ParseContext): ExecutionPlan
             op: 'NOTE',
             entryId: ref.entryId,
             targetId: null,
-            payload: { text: posArgs[1].value },
+            payload: { text: posArgs[1].value, certainty },
             source: 'text',
             formulaText: chunk.raw,
           });
-          canonicalText = `NOTE(${formatReference(ref.kind.sigil, ref.name)}, ${quoteString(posArgs[1].value)})`;
-          plainPreview = `Note on ${ref.name}: ${posArgs[1].value}`;
+          canonicalText = `${parsed.maybe ? 'MAYBE ' : ''}NOTE(${formatReference(ref.kind.sigil, ref.name)}, ${quoteString(posArgs[1].value)})`;
+          plainPreview = `${parsed.maybe ? 'Maybe note' : 'Note'} on ${ref.name}: ${posArgs[1].value}`;
           break;
         }
 

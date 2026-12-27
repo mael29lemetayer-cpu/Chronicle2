@@ -30,8 +30,10 @@ import { getEntrySnapshot } from '../engine/storyIndex';
 import { ensureMathSettings } from '../utils/mathSettings';
 import { EntryAvatar } from './KindIcon';
 import { ClickableFormulaText } from './ClickableFormulaText';
-import { SearchInput, UnderlineTabs } from './UiPrimitives';
+import { EmptyState, SearchInput, UnderlineTabs } from './UiPrimitives';
 import { loadStoryPageMemory, saveStoryPageMemoryPatch } from '../utils/pageMemory';
+import { collectStoryTheories, type TheoryRecord } from '../utils/theoryTracker';
+import { TheoriesTrackerPanel } from './TheoriesTrackerPanel';
 
 interface InboxViewProps {
   story: Story;
@@ -58,6 +60,9 @@ interface InboxViewProps {
   onClearPendingProposals: () => void;
   onOpenConsole?: () => void;
   onPeekEntry: (entryId: string) => void;
+  onOpenChapter?: (chapter: UnitNumber) => void;
+  onConfirmTheory?: (theory: TheoryRecord, chapter: UnitNumber) => void;
+  onRefuteTheory?: (theory: TheoryRecord, chapter: UnitNumber, reason: string) => void;
 }
 
 const ORIGIN_LABELS: Record<ProposalOrigin, string> = {
@@ -89,6 +94,9 @@ export function InboxView({
   onClearPendingProposals,
   onOpenConsole,
   onPeekEntry,
+  onOpenChapter,
+  onConfirmTheory,
+  onRefuteTheory,
 }: InboxViewProps) {
   const pendingProposals = useMemo(
     () =>
@@ -98,10 +106,28 @@ export function InboxView({
     [proposals],
   );
 
+  const openTheoriesCount = useMemo(
+    () =>
+      story.features.theories
+        ? collectStoryTheories({
+            index,
+            entries,
+            kinds,
+            relationTypes,
+            viewChapter: story.viewChapter,
+          }).open.length
+        : 0,
+    [story.features.theories, story.viewChapter, index, entries, kinds, relationTypes],
+  );
+
   const initialInboxMemory = useMemo(() => loadStoryPageMemory(story.id).inbox ?? {}, [story.id]);
 
-  const [section, setSection] = useState<'proposals' | 'notes'>(() => {
-    if (initialInboxMemory.section === 'proposals' || initialInboxMemory.section === 'notes') {
+  const [section, setSection] = useState<'proposals' | 'notes' | 'theories'>(() => {
+    if (
+      initialInboxMemory.section === 'proposals' ||
+      initialInboxMemory.section === 'notes' ||
+      (initialInboxMemory.section === 'theories' && story.features.theories)
+    ) {
       return initialInboxMemory.section;
     }
     return pendingProposals.length > 0 ? 'proposals' : 'notes';
@@ -623,7 +649,8 @@ export function InboxView({
           <p className="text-xs text-[var(--muted)] mt-0.5 tabular-nums">
             {pendingProposals.length} pending{' '}
             {pendingProposals.length === 1 ? 'proposal' : 'proposals'} · {inboxNotes.length}{' '}
-            {inboxNotes.length === 1 ? 'note' : 'notes'} waiting for triage
+            {inboxNotes.length === 1 ? 'note' : 'notes'}
+            {story.features.theories ? ` · ${openTheoriesCount} open ${openTheoriesCount === 1 ? 'theory' : 'theories'}` : ''}
           </p>
         </div>
         {onOpenConsole && (
@@ -638,7 +665,7 @@ export function InboxView({
         )}
       </div>
 
-      {/* Underline Mode Tabs: Proposals vs Notes */}
+      {/* Underline Mode Tabs: Proposals vs Quick Notes vs Theories */}
       <UnderlineTabs
         ariaLabel="Inbox lanes"
         activeId={section}
@@ -646,8 +673,27 @@ export function InboxView({
         items={[
           { id: 'proposals', label: 'Proposals', count: pendingProposals.length },
           { id: 'notes', label: 'Quick Notes', count: inboxNotes.length },
+          ...(story.features.theories
+            ? [{ id: 'theories' as const, label: 'Theories', count: openTheoriesCount }]
+            : []),
         ]}
       />
+
+      {/* LANE 0: THEORIES & MYSTERIES TRACKER */}
+      {section === 'theories' && story.features.theories && onConfirmTheory && onRefuteTheory && (
+        <TheoriesTrackerPanel
+          story={story}
+          kinds={kinds}
+          relationTypes={relationTypes}
+          entries={entries}
+          media={media}
+          index={index}
+          onPeekEntry={onPeekEntry}
+          onOpenChapter={onOpenChapter}
+          onConfirmTheory={onConfirmTheory}
+          onRefuteTheory={onRefuteTheory}
+        />
+      )}
 
       {/* LANE 1: PROPOSALS QUEUE */}
       {section === 'proposals' && (
@@ -709,24 +755,23 @@ export function InboxView({
           />
 
           {displayedProposals.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-[var(--border)] py-12 text-center px-4">
-              <InboxIcon className="mx-auto h-8 w-8 text-[var(--muted)] opacity-60" />
-              <p className="mt-2 text-sm font-medium text-[var(--text)]">No pending proposals</p>
-              <p className="mt-1 text-xs text-[var(--muted)]">
-                Commands and audit suggestions from Math Console arrive here so you can accept,
-                modify, or reject them.
-              </p>
-              {onOpenConsole && (
-                <button
-                  type="button"
-                  onClick={onOpenConsole}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
-                >
-                  <Terminal className="h-3.5 w-3.5" />
-                  Go to Math Console
-                </button>
-              )}
-            </div>
+            <EmptyState
+              icon={<InboxIcon className="h-8 w-8" />}
+              title="No pending proposals"
+              description="Commands and audit suggestions from Math Console arrive here so you can accept, modify, or reject them."
+              action={
+                onOpenConsole ? (
+                  <button
+                    type="button"
+                    onClick={onOpenConsole}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    Go to Math Console
+                  </button>
+                ) : undefined
+              }
+            />
           ) : (
             <div className="flex flex-col gap-3">
               {displayedProposals.map((prop) => renderProposalCard(prop))}
@@ -824,13 +869,11 @@ export function InboxView({
               {renderNoteCard(inboxNotes[0], true)}
             </div>
           ) : displayedNotes.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-[var(--border)] py-12 text-center">
-              <InboxIcon className="mx-auto h-8 w-8 text-[var(--muted)] opacity-60" />
-              <p className="mt-2 text-sm font-medium text-[var(--text)]">Notes inbox is clear</p>
-              <p className="mt-1 text-xs text-[var(--muted)]">
-                Quick notes from the overlay or composer appear here until triaged.
-              </p>
-            </div>
+            <EmptyState
+              icon={<InboxIcon className="h-8 w-8" />}
+              title="Notes inbox is clear"
+              description="Quick notes from the overlay or composer appear here until triaged."
+            />
           ) : (
             <div className="flex flex-col gap-3">
               {displayedNotes.map((note) => renderNoteCard(note))}

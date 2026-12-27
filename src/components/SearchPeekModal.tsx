@@ -624,7 +624,7 @@ export function PeekCardModal({
 
   const handleExportHtml = () => {
     setExportOpen(false);
-    exportEntrySpoilerSafeHtml({
+    void exportEntrySpoilerSafeHtml({
       story,
       snapshot: snap,
       chapter: story.viewChapter,

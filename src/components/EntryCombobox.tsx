@@ -27,7 +27,7 @@ interface Props {
   ariaLabel: string;
 }
 
-export function EntryCombobox({ items, value, onSelect, allLabel, ariaLabel }: Props) {
+export const EntryCombobox = React.memo(function EntryCombobox({ items, value, onSelect, allLabel, ariaLabel }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('');
@@ -36,11 +36,15 @@ export function EntryCombobox({ items, value, onSelect, allLabel, ariaLabel }: P
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const selected = items.find((i) => i.id === value) ?? null;
+  const selected = useMemo(() => (value ? items.find((i) => i.id === value) ?? null : null), [items, value]);
 
-  const kinds = useMemo(() => [...new Map(items.map((i) => [i.kindId, i])).values()], [items]);
+  const kinds = useMemo(
+    () => (open ? [...new Map(items.map((i) => [i.kindId, i])).values()] : []),
+    [items, open],
+  );
 
   const results = useMemo(() => {
+    if (!open) return [];
     const q = normalizeName(query);
     const rank = (i: ComboItem) => {
       if (!q) return 0;
@@ -56,7 +60,7 @@ export function EntryCombobox({ items, value, onSelect, allLabel, ariaLabel }: P
       .filter((x) => x.r >= 0)
       .sort((a, b) => a.r - b.r || b.i.degree - a.i.degree || a.i.name.localeCompare(b.i.name))
       .map((x) => x.i);
-  }, [items, query, kind]);
+  }, [items, query, kind, open]);
 
   useEffect(() => setActive(0), [query, kind, open]);
   useEffect(() => {
@@ -229,4 +233,4 @@ export function EntryCombobox({ items, value, onSelect, allLabel, ariaLabel }: P
       {menuNode && (portalTarget ? createPortal(menuNode, portalTarget) : menuNode)}
     </div>
   );
-}
+});

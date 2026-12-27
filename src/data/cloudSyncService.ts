@@ -172,7 +172,6 @@ export async function pullCloudSnapshot(uid: string): Promise<PullCloudResult> {
 
   const chunksByStoryId = new Map<string, CloudPulledChunkDoc[]>();
   for (const st of stories) {
-    if (st.deleted) continue;
     const chunksPath = `users/${safeUid}/stories/${st.storyId}/chunks`;
     try {
       const chunksQuery = query(

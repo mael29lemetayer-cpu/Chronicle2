@@ -1,4 +1,9 @@
-import type { ChronicleDatabase } from '../types/chronicle';
+import type { ChronicleDatabase, PurgedStoryTombstone } from '../types/chronicle';
+import {
+  mergeDismissedSeedOrigins,
+  mergeTombstones,
+  resolveCanonicalSeedOrigin,
+} from './storySyncEngine';
 
 export interface CompactionStats {
   purgedStories: number;
@@ -20,26 +25,34 @@ export interface CompactionResult {
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 /**
- * Collects every IndexedDB media `blobKey` still referenced anywhere in the database
- * (non-deleted portraits, story covers, entry covers in `db.media`, and Atlas maps in `db.storyMaps`).
- * Any blob in `chronicle_media_v1` not present in this set is an orphan safe to prune.
+ * Collects every IndexedDB media `blobKey` that must NOT be pruned:
+ * - Portraits, covers, and Atlas maps in active stories
+ * - Portraits, covers, and Atlas maps in 30-day Binned stories & soft-deleted items (so Bin restore keeps images!)
+ * - Portraits, covers, and Atlas maps referenced by any stored Safety Restore Point snapshot
  */
-export function collectActiveMediaBlobKeys(db: ChronicleDatabase): Set<string> {
+export function collectActiveMediaBlobKeys(
+  db: ChronicleDatabase,
+  extraSnapshots: ChronicleDatabase[] = [],
+): Set<string> {
   const active = new Set<string>();
-  const liveStoryIds = new Set(
-    db.stories.filter((s) => s.deletedAt === null).map((s) => s.id),
-  );
 
-  for (const m of db.media) {
-    if (m.deletedAt === null && liveStoryIds.has(m.storyId) && m.blobKey) {
-      active.add(m.blobKey);
+  const collectFromDb = (target: ChronicleDatabase) => {
+    const knownStoryIds = new Set(target.stories.map((s) => s.id));
+    for (const m of target.media ?? []) {
+      if (knownStoryIds.has(m.storyId) && m.blobKey) {
+        active.add(m.blobKey);
+      }
     }
-  }
+    for (const mp of target.storyMaps ?? []) {
+      if (knownStoryIds.has(mp.storyId) && mp.imageBlobKey) {
+        active.add(mp.imageBlobKey);
+      }
+    }
+  };
 
-  for (const mp of db.storyMaps ?? []) {
-    if (mp.deletedAt === null && liveStoryIds.has(mp.storyId) && mp.imageBlobKey) {
-      active.add(mp.imageBlobKey);
-    }
+  collectFromDb(db);
+  for (const snap of extraSnapshots) {
+    collectFromDb(snap);
   }
 
   return active;
@@ -80,10 +93,25 @@ export function compactDatabase(
   // Never purge the last remaining story
   const activeStories = db.stories.filter((s) => s.deletedAt === null);
   const purgedStoryIds = new Set<string>();
+  const expiredTombstones: PurgedStoryTombstone[] = [];
+  const expiredSeedOrigins: string[] = [];
   const nextStories = db.stories.filter((s) => {
     if (activeStories.length > 0 && isExpired(s.deletedAt)) {
       purgedStoryIds.add(s.id);
       stats.purgedStories++;
+      const seedOrigin = resolveCanonicalSeedOrigin(s);
+      const hasOtherCopy =
+        seedOrigin !== null &&
+        db.stories.some((other) => other.id !== s.id && resolveCanonicalSeedOrigin(other) === seedOrigin);
+      expiredTombstones.push({
+        storyId: s.id,
+        title: s.name,
+        templateOrigin: hasOtherCopy ? null : seedOrigin,
+        purgedAt: nowMs,
+      });
+      if (seedOrigin && !hasOtherCopy) {
+        expiredSeedOrigins.push(seedOrigin);
+      }
       return false;
     }
     return true;
@@ -91,10 +119,21 @@ export function compactDatabase(
 
   const liveStoryIds = new Set(nextStories.map((s) => s.id));
 
-  const nextKinds =
-    purgedStoryIds.size > 0
-      ? db.kinds.filter((k) => liveStoryIds.has(k.storyId))
-      : db.kinds;
+  const nextEntries = db.entries.filter((e) => {
+    if (!liveStoryIds.has(e.storyId) || isExpired(e.deletedAt)) {
+      stats.purgedEntries++;
+      return false;
+    }
+    return true;
+  });
+
+  const referencedKindIds = new Set(nextEntries.map((e) => e.kindId));
+  const nextKinds = db.kinds.filter((k) => {
+    if (!liveStoryIds.has(k.storyId)) return false;
+    // Only purge a soft-deleted Kind after retention expires AND no remaining entry still references it
+    if (isExpired(k.deletedAt) && !referencedKindIds.has(k.id)) return false;
+    return true;
+  });
 
   const nextRelationTypes =
     purgedStoryIds.size > 0
@@ -105,14 +144,6 @@ export function compactDatabase(
     purgedStoryIds.size > 0
       ? db.layouts.filter((l) => liveStoryIds.has(l.storyId))
       : db.layouts;
-
-  const nextEntries = db.entries.filter((e) => {
-    if (!liveStoryIds.has(e.storyId) || isExpired(e.deletedAt)) {
-      stats.purgedEntries++;
-      return false;
-    }
-    return true;
-  });
 
   const nextLogs = db.logs.filter((l) => {
     if (!liveStoryIds.has(l.storyId) || isExpired(l.deletedAt)) {
@@ -205,6 +236,21 @@ export function compactDatabase(
     return { db, changed: false, stats };
   }
 
+  const nextSettings =
+    expiredTombstones.length > 0 || expiredSeedOrigins.length > 0
+      ? {
+          ...db.settings,
+          purgedStoryTombstones: mergeTombstones(
+            db.settings?.purgedStoryTombstones,
+            expiredTombstones,
+          ),
+          dismissedSeedOrigins: mergeDismissedSeedOrigins(
+            db.settings?.dismissedSeedOrigins,
+            expiredSeedOrigins,
+          ),
+        }
+      : db.settings;
+
   return {
     changed: true,
     stats,
@@ -221,6 +267,7 @@ export function compactDatabase(
       storyMaps: nextStoryMaps,
       drafts: nextDrafts,
       recentFormulas: nextRecentFormulas,
+      settings: nextSettings,
     },
   };
 }

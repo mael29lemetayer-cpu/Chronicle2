@@ -116,6 +116,29 @@ export const BUILTIN_STORY_APPEARANCE_PROFILES: BuiltinStoryAppearanceProfile[] 
       territoryColorMode: 'custom',
     },
   },
+  {
+    key: 'golden_kamuy',
+    matchTemplateOrigins: ['Golden Kamuy (Hokkaido Gold Hunt)'],
+    matchNamePrefixes: ['golden kamuy'],
+    appearance: {
+      paletteId: 'archival',
+      accentColor: '#B45309',
+      useStoryAccent: true,
+    },
+    atlasDefaults: {
+      mapBackdrop: 'parchment',
+      territoryStyle: 'parchment',
+      territoryColorMode: 'custom',
+      territoryFillOpacity: 0.24,
+      showOccupantPortraitsOnMap: true,
+    },
+    territoryStylesByEntryName: {
+      hokkaido: { colorOverride: '#B45309', fillPattern: 'solid', fillOpacity: 0.2 },
+      karafuto: { colorOverride: '#0284C7', fillPattern: 'hatch', fillOpacity: 0.26 },
+      'abashiri prison': { colorOverride: '#7F1D1D', fillPattern: 'dots', fillOpacity: 0.24 },
+      'goryokaku star fort': { colorOverride: '#D97706', fillPattern: 'solid', fillOpacity: 0.26 },
+    },
+  },
 ];
 
 export function matchBuiltinAppearanceProfile(

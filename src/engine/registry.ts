@@ -289,7 +289,7 @@ export const FUNCTION_REGISTRY: FunctionSpec[] = [
       { name: 'ref', type: 'ref', help: 'Entry reference' },
       { name: 'text', type: 'text', help: 'Observation text' },
     ],
-    allowsMaybe: false,
+    allowsMaybe: true,
     allowedInAiDump: true,
   },
   {

@@ -21,6 +21,7 @@ import {
   sanitizeForFirestore,
   sanitizeFirestoreId,
 } from './cloudSyncCodec';
+import { reconcileDatabasesForSync } from './storySyncEngine';
 
 export interface GitHubVaultConfig {
   owner: string;
@@ -317,8 +318,9 @@ export function reassembleDatabaseFromGitHubVault(
   workspace: GitHubVaultWorkspaceFile | null,
   storyFiles: GitHubVaultStoryFile[],
 ): ChronicleDatabase {
-  const activeFiles = storyFiles.filter((f) => !f.deleted && f.story);
-  if (activeFiles.length === 0) return localDb;
+  const validFiles = storyFiles.filter((f) => Boolean(f.story));
+  const hasAnyActive = validFiles.some((f) => !f.deleted && f.story.deletedAt === null);
+  if (validFiles.length === 0 || !hasAnyActive) return localDb;
 
   const localMediaDataById = new Map<string, string>();
   for (const m of localDb.media) {
@@ -343,8 +345,11 @@ export function reassembleDatabaseFromGitHubVault(
   const storyMaps: StoryMap[] = [];
   const layouts: LayoutPosition[] = [];
 
-  for (const sf of activeFiles) {
-    stories.push(sf.story);
+  for (const sf of validFiles) {
+    const normalizedStory: Story = sf.deleted && sf.story.deletedAt === null
+      ? { ...sf.story, deletedAt: Date.now() }
+      : sf.story;
+    stories.push(normalizedStory);
     if (Array.isArray(sf.kinds)) kinds.push(...sf.kinds);
     if (Array.isArray(sf.relationTypes)) relationTypes.push(...sf.relationTypes);
     if (Array.isArray(sf.entries)) entries.push(...sf.entries);
@@ -408,18 +413,6 @@ export function reassembleDatabaseFromGitHubVault(
   };
 }
 
-function mergeUniqueById<T extends { id: string }>(primary: T[], secondary: T[]): T[] {
-  const seen = new Set(primary.map((i) => i.id));
-  const out = [...primary];
-  for (const item of secondary) {
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      out.push(item);
-    }
-  }
-  return out;
-}
-
 export function mergeLocalAndGitHubVault(
   localDb: ChronicleDatabase,
   workspace: GitHubVaultWorkspaceFile | null,
@@ -427,51 +420,7 @@ export function mergeLocalAndGitHubVault(
   seededStoryIds: Set<string> = new Set(),
 ): ChronicleDatabase {
   const vaultDb = reassembleDatabaseFromGitHubVault(localDb, workspace, storyFiles);
-  const vaultStoryIds = new Set(vaultDb.stories.map((s) => s.id));
-  const uniqueLocalStories = localDb.stories.filter(
-    (s) => s.deletedAt === null && !vaultStoryIds.has(s.id) && !seededStoryIds.has(s.id),
-  );
-
-  if (uniqueLocalStories.length === 0) {
-    return {
-      ...vaultDb,
-      userTemplates: mergeUniqueById(vaultDb.userTemplates ?? [], localDb.userTemplates ?? []),
-      userKindPresets: mergeUniqueById(
-        vaultDb.userKindPresets ?? [],
-        localDb.userKindPresets ?? [],
-      ),
-      userRelationPresets: mergeUniqueById(
-        vaultDb.userRelationPresets ?? [],
-        localDb.userRelationPresets ?? [],
-      ),
-    };
-  }
-
-  const uniqueIds = new Set(uniqueLocalStories.map((s) => s.id));
-  return {
-    ...vaultDb,
-    stories: [...vaultDb.stories, ...uniqueLocalStories],
-    kinds: [...vaultDb.kinds, ...localDb.kinds.filter((k) => uniqueIds.has(k.storyId))],
-    relationTypes: [
-      ...vaultDb.relationTypes,
-      ...localDb.relationTypes.filter((r) => uniqueIds.has(r.storyId)),
-    ],
-    entries: [...vaultDb.entries, ...localDb.entries.filter((e) => uniqueIds.has(e.storyId))],
-    logs: [...vaultDb.logs, ...localDb.logs.filter((l) => uniqueIds.has(l.storyId))],
-    notes: [...vaultDb.notes, ...localDb.notes.filter((n) => uniqueIds.has(n.storyId))],
-    media: [...vaultDb.media, ...localDb.media.filter((m) => uniqueIds.has(m.storyId))],
-    storyMaps: [
-      ...(vaultDb.storyMaps ?? []),
-      ...(localDb.storyMaps ?? []).filter((sm) => uniqueIds.has(sm.storyId)),
-    ],
-    layouts: [...vaultDb.layouts, ...localDb.layouts.filter((l) => uniqueIds.has(l.storyId))],
-    userTemplates: mergeUniqueById(vaultDb.userTemplates ?? [], localDb.userTemplates ?? []),
-    userKindPresets: mergeUniqueById(vaultDb.userKindPresets ?? [], localDb.userKindPresets ?? []),
-    userRelationPresets: mergeUniqueById(
-      vaultDb.userRelationPresets ?? [],
-      localDb.userRelationPresets ?? [],
-    ),
-  };
+  return reconcileDatabasesForSync(localDb, vaultDb, { seededStoryIds });
 }
 
 export function formatGitHubVaultError(error: unknown): string {

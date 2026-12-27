@@ -56,7 +56,7 @@ function isRouteMatchingItem(activeRoute: string, itemId: string): boolean {
   return false;
 }
 
-export function MobileGroupedBottomBar({
+export const MobileGroupedBottomBar = React.memo(function MobileGroupedBottomBar({
   items,
   activeRoute,
   onSelectRoute,
@@ -532,4 +532,4 @@ export function MobileGroupedBottomBar({
       </nav>
     </>
   );
-}
+});

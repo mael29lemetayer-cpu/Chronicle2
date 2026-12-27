@@ -742,7 +742,7 @@ export function AppearanceDrawer({
 
         <div className="border-t border-[var(--border)] px-4 py-3 flex items-center justify-between gap-2 text-xs bg-[var(--canvas)]/60">
           <span className="text-[11px] text-[var(--muted)]">
-            Typography, density &amp; corners in Studio
+            Motion, navigation &amp; overlays live in Studio
           </span>
           <button
             type="button"
@@ -753,7 +753,7 @@ export function AppearanceDrawer({
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
           >
             <Sliders className="h-3 w-3" />
-            All Settings
+            All Interface Settings
           </button>
         </div>
       </aside>

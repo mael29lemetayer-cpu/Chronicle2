@@ -33,7 +33,7 @@ import {
   SearchableOptionSelect,
   type SearchableSelectOption,
 } from './SearchablePickers';
-import { SearchInput } from './UiPrimitives';
+import { StandardFilterBar } from './StandardFilterBar';
 import { loadStoryPageMemory, saveStoryPageMemoryPatch } from '../utils/pageMemory';
 
 export interface LogStreamListProps {
@@ -124,7 +124,15 @@ export function LogStreamList({
   const [sort, setSort] = useState<LogSortMode>(
     () => (initialLogsMemory.sort as LogSortMode) || defaultSort,
   );
+  useEffect(() => {
+    if (!showFullFilters) {
+      setSort(defaultSort);
+    }
+  }, [defaultSort, showFullFilters]);
   const [visibleCount, setVisibleCount] = useState(initialPageSize);
+  const [filtersOpen, setFiltersOpen] = useState(
+    () => Boolean(initialLogsMemory.kindId || initialLogsMemory.entryId || initialLogsMemory.chapterFilter),
+  );
 
   // Multi-select state (matching LibraryView selection ergonomics)
   const [selectMode, setSelectMode] = useState(false);
@@ -371,93 +379,157 @@ export function LogStreamList({
     visibleStatements.length > 0 &&
     visibleStatements.every((s) => selectedSet.has(s.statementId));
 
+  const secondaryFilterCount = [
+    Boolean(kindId),
+    Boolean(entryId),
+    Boolean(chapterFilter.trim()),
+    opType !== 'ALL',
+  ].filter(Boolean).length;
+
   return (
     <div className="space-y-3">
-      {/* Unified Search & Filter Bar */}
-      <div className="flex flex-wrap items-center gap-2">
-        <SearchInput
-          value={query}
-          onChange={(val) => {
-            setQuery(val);
-            setVisibleCount(initialPageSize);
-          }}
-          placeholder={showFullFilters ? 'Search formulas, entries, chapters, evidence…' : 'Filter history log…'}
-          ariaLabel="Search logs"
-          size="sm"
-          surface="canvas"
-          className="flex-1 min-w-[180px]"
-          count={{ shown: filtered.length, total: showDeleted ? deletedCount : activeCount }}
-        />
+      {/* Standardized Search + Primary Controls + Collapsible Filter Drawer */}
+      <StandardFilterBar
+        search={query}
+        onSearchChange={(val) => {
+          setQuery(val);
+          setVisibleCount(initialPageSize);
+        }}
+        searchPlaceholder={
+          showFullFilters ? 'Search formulas, entries, chapters, evidence…' : 'Filter history log…'
+        }
+        searchAriaLabel="Search logs"
+        count={{ shown: filtered.length, total: showDeleted ? deletedCount : activeCount }}
+        activeFilterCount={showFullFilters ? secondaryFilterCount : opType !== 'ALL' ? 1 : 0}
+        filtersOpen={filtersOpen}
+        onToggleFilters={() => setFiltersOpen((v) => !v)}
+        onResetFilters={resetFilters}
+        primaryControls={
+          <>
+            {/* Sort selector */}
+            <select
+              value={sort}
+              onChange={(e) => setSort(e.target.value as LogSortMode)}
+              aria-label="Sort logs"
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+            >
+              <option value="newest">Newest edits first</option>
+              <option value="oldest">Oldest edits first</option>
+              <option value="chapter_desc">{story.vocabulary.unitSingular} high → low</option>
+              <option value="chapter_asc">{story.vocabulary.unitSingular} low → high</option>
+            </select>
 
-        {/* Dynamic Op Type Filter */}
-        {availableOpTypes.length > 1 && (
-          <select
-            value={opType}
-            onChange={(e) => {
-              setOpType(e.target.value as OpType | 'ALL');
-              setVisibleCount(initialPageSize);
-            }}
-            aria-label="Filter by operation type"
-            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
-          >
-            <option value="ALL">All types</option>
-            {availableOpTypes.map((t) => (
-              <option key={t} value={t}>
-                {OP_LABELS[t] ?? t} ({t})
-              </option>
-            ))}
-          </select>
-        )}
+            {/* Select Mode Toggle (mirrors Library multi-select) */}
+            {(activeCount > 0 || deletedCount > 0) && (
+              <button
+                type="button"
+                onClick={toggleSelectMode}
+                aria-pressed={selectMode}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  selectMode
+                    ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                {selectMode ? 'Done' : 'Select'}
+              </button>
+            )}
 
-        {/* Sort selector */}
-        <select
-          value={sort}
-          onChange={(e) => setSort(e.target.value as LogSortMode)}
-          aria-label="Sort logs"
-          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
-        >
-          <option value="newest">Newest edits first</option>
-          <option value="oldest">Oldest edits first</option>
-          <option value="chapter_desc">{story.vocabulary.unitSingular} high → low</option>
-          <option value="chapter_asc">{story.vocabulary.unitSingular} low → high</option>
-        </select>
+            {showDeletedToggle && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDeleted((v) => !v);
+                  setOpType('ALL');
+                  setVisibleCount(initialPageSize);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  showDeleted
+                    ? 'border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {showDeleted ? `Viewing Deleted (${deletedCount})` : `Deleted Bin (${deletedCount})`}
+              </button>
+            )}
+          </>
+        }
+        drawerContent={
+          showFullFilters || availableOpTypes.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {availableOpTypes.length > 1 && (
+                <select
+                  value={opType}
+                  onChange={(e) => {
+                    setOpType(e.target.value as OpType | 'ALL');
+                    setVisibleCount(initialPageSize);
+                  }}
+                  aria-label="Filter by operation type"
+                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                >
+                  <option value="ALL">All types</option>
+                  {availableOpTypes.map((t) => (
+                    <option key={t} value={t}>
+                      {OP_LABELS[t] ?? t} ({t})
+                    </option>
+                  ))}
+                </select>
+              )}
 
-        {/* Select Mode Toggle (mirrors Library multi-select) */}
-        {(activeCount > 0 || deletedCount > 0) && (
-          <button
-            type="button"
-            onClick={toggleSelectMode}
-            aria-pressed={selectMode}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
-              selectMode
-                ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-            }`}
-          >
-            <CheckSquare className="h-3.5 w-3.5" />
-            {selectMode ? 'Done' : 'Select'}
-          </button>
-        )}
+              {showFullFilters && (
+                <>
+                  <SearchableOptionSelect
+                    value={kindId}
+                    onChange={(val) => {
+                      setKindId(val);
+                      setEntryId('');
+                      setVisibleCount(initialPageSize);
+                    }}
+                    placeholder="All kinds"
+                    searchPlaceholder="Search kinds…"
+                    ariaLabel="Filter logs by kind"
+                    className="w-40"
+                    options={kinds.map((k) => ({
+                      value: k.id,
+                      label: k.name,
+                      sigil: k.sigil,
+                      color: k.color,
+                    }))}
+                  />
 
-        {showDeletedToggle && (
-          <button
-            type="button"
-            onClick={() => {
-              setShowDeleted((v) => !v);
-              setOpType('ALL');
-              setVisibleCount(initialPageSize);
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
-              showDeleted
-                ? 'border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300'
-                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-            }`}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            {showDeleted ? `Viewing Deleted (${deletedCount})` : `Deleted Bin (${deletedCount})`}
-          </button>
-        )}
-      </div>
+                  <SearchableOptionSelect
+                    options={entryFilterOptions}
+                    value={entryId}
+                    onChange={(val) => {
+                      setEntryId(val);
+                      setVisibleCount(initialPageSize);
+                    }}
+                    placeholder="Any entry..."
+                    searchPlaceholder="Search entry..."
+                    ariaLabel="Filter logs by entry"
+                    className="w-48 sm:w-56"
+                  />
+
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={chapterFilter}
+                    onChange={(e) => {
+                      setChapterFilter(e.target.value);
+                      setVisibleCount(initialPageSize);
+                    }}
+                    placeholder={`${story.vocabulary.unitShort} #`}
+                    aria-label={`Filter by ${story.vocabulary.unitSingular}`}
+                    className="w-24 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono-code text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                  />
+                </>
+              )}
+            </div>
+          ) : undefined
+        }
+      />
 
       {/* Bulk Action Bar (visible while Select Mode is active) */}
       {selectMode && (
@@ -577,71 +649,7 @@ export function LogStreamList({
         </div>
       )}
 
-      {/* Extended Filters Row (Full Log View) */}
-      {showFullFilters && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/50 p-2.5">
-          <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-muted)]">
-            <Filter className="h-3 w-3" />
-            Filter
-          </span>
 
-          <SearchableOptionSelect
-            value={kindId}
-            onChange={(val) => {
-              setKindId(val);
-              setEntryId('');
-              setVisibleCount(initialPageSize);
-            }}
-            placeholder="All kinds"
-            searchPlaceholder="Search kinds…"
-            ariaLabel="Filter logs by kind"
-            className="w-40"
-            options={kinds.map((k) => ({
-              value: k.id,
-              label: k.name,
-              sigil: k.sigil,
-              color: k.color,
-            }))}
-          />
-
-          <SearchableOptionSelect
-            options={entryFilterOptions}
-            value={entryId}
-            onChange={(val) => {
-              setEntryId(val);
-              setVisibleCount(initialPageSize);
-            }}
-            placeholder="Any entry..."
-            searchPlaceholder="Search entry..."
-            ariaLabel="Filter logs by entry"
-            className="w-48 sm:w-56"
-          />
-
-          <input
-            type="number"
-            step="0.5"
-            value={chapterFilter}
-            onChange={(e) => {
-              setChapterFilter(e.target.value);
-              setVisibleCount(initialPageSize);
-            }}
-            placeholder={`${story.vocabulary.unitShort} #`}
-            aria-label={`Filter by ${story.vocabulary.unitSingular}`}
-            className="w-24 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono-code text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
-          />
-
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
-            >
-              <X className="h-3 w-3" />
-              Clear filters
-            </button>
-          )}
-        </div>
-      )}
 
       {/* Results Count Header */}
       <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)]">

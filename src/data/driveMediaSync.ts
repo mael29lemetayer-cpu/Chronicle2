@@ -10,7 +10,7 @@ import type { ChronicleDatabase } from '../types/chronicle';
 import {
   clearDriveAccessToken,
   getDriveAccessToken,
-} from '../firebase';
+} from '../firebaseAuth';
 import {
   listAllStoredBlobs,
   loadMediaBlob,
@@ -409,6 +409,7 @@ export async function syncAllMediaWithDrive(
         { skipRemoteMirror: true },
       );
       downloaded += 1;
+      done += 1;
       onProgress?.({ phase: 'downloading', completed: done, total: plan.toDownload.length });
     });
   }

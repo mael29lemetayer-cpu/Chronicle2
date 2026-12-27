@@ -17,6 +17,7 @@ import {
   Home,
   Images,
   Inbox as InboxIcon,
+  Keyboard,
   Library,
   Lock,
   Map as MapIcon,
@@ -49,6 +50,7 @@ import type {
   LayoutPosition,
   LogOp,
   MathConsoleSettings,
+  MediaItem,
   NoteItem,
   OpSource,
   OrganicIntent,
@@ -77,12 +79,41 @@ import {
   exportStoryMarkdown,
   extractTemplateFromStory,
   generateScaleFixture,
+  GOLDEN_KAMUY_SEED_ORIGIN,
   LOTM_BOOK1_SEED_ORIGIN,
   MAGUS_SEED_ORIGIN,
 } from './data/storyFactory';
-import { loadDatabase, saveDatabase } from './data/storage';
+import {
+  loadAllSafetySnapshotDbs,
+  loadDatabase,
+  requestPersistentBrowserStorage,
+  resetStorageWriteCache,
+  saveDatabase,
+  setStorageErrorListener,
+} from './data/storage';
 import { applySeedStoryAppearances } from './utils/storyAppearanceSeeder';
 import { collectActiveMediaBlobKeys, compactDatabase } from './utils/storageCompaction';
+import { migrateAndNormalizeDatabase } from './utils/dbMigrationAndHealth';
+import {
+  buildFullDatabaseZip,
+  buildObsidianVaultZip,
+  buildSingleStoryZip,
+  collectStoryMediaBlobKeys,
+  extractSingleStoryBundle,
+  isSingleStoryBundle,
+  mergeSingleStoryBundleIntoDb,
+  parseBackupZip,
+  type ArchiveMediaBlob,
+} from './utils/backupArchive';
+import {
+  deduplicateDatabaseStories,
+  findDuplicateStoryGroups,
+  isSeedStorySuppressed,
+  permanentlyPurgeStoryFromDb,
+  resolveCanonicalSeedOrigin,
+  restoreStoryFromBinInDb,
+  softDeleteStoryInDb,
+} from './utils/storySyncEngine';
 import { upsertUserKindPreset } from './utils/customizeHelpers';
 import {
   applyExecutionPlan,
@@ -118,7 +149,20 @@ import {
 } from './engine/androidBridge';
 import { ChapterSliderBar } from './components/ChapterSliderBar';
 import { StoryOverviewView } from './components/StoryOverviewView';
+import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { HoverPreviewProvider } from './components/HoverPreviewProvider';
+import {
+  isEditableKeyboardTarget,
+  resolveGlobalShortcut,
+} from './utils/keyboardShortcuts';
+import {
+  dismissBackupNudgeForDays,
+  evaluateBackupNudge,
+  loadBackupNudgeState,
+  recordBackupNudgeEdit,
+  resetBackupNudgeAfterSave,
+  type BackupNudgeState,
+} from './utils/backupNudge';
 import type { RenameEntryPayload } from './components/EntrySheetView';
 import type { CommandPaletteActions } from './components/SearchPeekModal';
 import type { User } from 'firebase/auth';
@@ -150,7 +194,9 @@ import {
   reassembleDatabaseFromGitHubVault,
   type GitHubVaultConfig,
 } from './utils/githubVaultCodec';
-import { UnderlineTabs } from './components/UiPrimitives';
+import { ModalSheet, UnderlineTabs } from './components/UiPrimitives';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import { useSafetySnapshots } from './hooks/useSafetySnapshots';
 import {
   adaptColorForTheme,
   buildPaletteAssignmentsForStory,
@@ -165,14 +211,18 @@ import {
   blobToDataUrl,
   compressImageFile,
   dataUrlToBlob,
+  listAllStoredBlobs,
   loadMediaBlob,
   notifyAllMediaKeys,
   pruneUnusedMediaBlobs,
   registerMediaSavedListener,
   registerRemoteMediaResolver,
   saveMediaBlob,
+  setMediaStorageErrorListener,
   type CompressedImageResult,
 } from './data/mediaStore';
+import type { BatchEntryDraft } from './engine/workspaceHelpers';
+import { buildRefutationNoteFormula, type TheoryRecord } from './utils/theoryTracker';
 import type { DriveSyncProgress } from './data/driveMediaSync';
 import {
   formatDriveErrorMessage,
@@ -325,7 +375,17 @@ function downloadTextFile(filename: string, content: string, mime = 'application
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadBinaryFile(filename: string, bytes: Uint8Array, mime = 'application/zip') {
+  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function isCloudQuotaExceededError(error: unknown): boolean {
@@ -359,6 +419,14 @@ function getOrCreateLocalDeviceId(): string {
   }
 }
 
+let githubRuntimePromise: Promise<typeof import('./data/githubVaultService')> | null = null;
+function loadGitHubRuntime() {
+  if (!githubRuntimePromise) {
+    githubRuntimePromise = import('./data/githubVaultService');
+  }
+  return githubRuntimePromise;
+}
+
 let cloudRuntimePromise: Promise<{
   authMod: typeof import('firebase/auth');
   firebaseMod: typeof import('./firebase');
@@ -374,7 +442,7 @@ function loadCloudRuntime() {
       import('./firebase'),
       import('./data/cloudSyncService'),
       import('./data/driveMediaSync'),
-      import('./data/githubVaultService'),
+      loadGitHubRuntime(),
     ]).then(([authMod, firebaseMod, syncMod, driveMod, ghMod]) => ({
       authMod,
       firebaseMod,
@@ -415,9 +483,11 @@ export default function App() {
   const [dbHistoryState, setDbHistoryState] = useState<{
     present: ChronicleDatabase;
     history: HistoryStack<ChronicleDatabase>;
+    commitSeq?: number;
   }>(() => ({
     present: createBootstrapDatabase(),
     history: createEmptyHistory(),
+    commitSeq: 0,
   }));
   const db = dbHistoryState.present;
   const dbHistory = dbHistoryState.history;
@@ -449,6 +519,7 @@ export default function App() {
         return {
           present: next,
           history: pushHistory(state.history, state.present, label),
+          commitSeq: (state.commitSeq ?? 0) + 1,
         };
       });
     },
@@ -586,8 +657,15 @@ export default function App() {
     chapter: UnitNumber;
   } | null>(null);
   const [storySwitcherOpen, setStorySwitcherOpen] = useState(false);
+  const [storySwitcherInitialView, setStorySwitcherInitialView] = useState<'list' | 'bin'>('list');
   const [appearanceDrawerOpen, setAppearanceDrawerOpen] = useState(false);
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [backupNudgeState, setBackupNudgeState] = useState<BackupNudgeState>(() =>
+    loadBackupNudgeState(),
+  );
+  const lastTrackedCommitSeqRef = useRef<number>(0);
+  const lastTrackedSyncTsRef = useRef<number>(0);
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [cloudAuthReady, setCloudAuthReady] = useState(false);
   const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('signed_out');
@@ -648,13 +726,22 @@ export default function App() {
     newKindId?: string | null;
     relationId?: string | null;
     batchEntryIds?: string[] | null;
+    batchDrafts?: BatchEntryDraft[] | null;
     presetId?: string | null;
     editingStatement?: { statementId: string; formulaText: string; chapter: UnitNumber } | null;
   }>({ open: false });
 
-  // Snackbar / Toast
+  const {
+    snapshots: safetySnapshots,
+    captureSnapshot: captureSafetySnapshot,
+    restoreSnapshot: loadSafetySnapshotById,
+    removeSnapshot: removeSafetySnapshotById,
+  } = useSafetySnapshots();
+
+  // Snackbar / Toast & Storage Write Error Banner
   const [undoBanner, setUndoBanner] = useState<UndoBannerState | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [storageErrorMsg, setStorageErrorMsg] = useState<string | null>(null);
   const undoTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -703,6 +790,17 @@ export default function App() {
     showToast(`Redid: ${nextRedoLabel}`);
   }, [nextRedoLabel, showToast]);
 
+  // Request persistent browser storage & surface any IndexedDB / quota write failures immediately
+  useEffect(() => {
+    setStorageErrorListener((msg) => setStorageErrorMsg(msg));
+    setMediaStorageErrorListener((msg) => setStorageErrorMsg(msg));
+    void requestPersistentBrowserStorage();
+    return () => {
+      setStorageErrorListener(null);
+      setMediaStorageErrorListener(null);
+    };
+  }, []);
+
   // Hydrate from IndexedDB on mount (only dynamically loads showcase seed scripts when needed)
   useEffect(() => {
     let active = true;
@@ -712,10 +810,16 @@ export default function App() {
     const scheduleOrphanMediaPrune = (targetDb: ChronicleDatabase) => {
       const runPrune = () => {
         if (!active) return;
-        const activeKeys = collectActiveMediaBlobKeys(targetDb);
-        void pruneUnusedMediaBlobs(activeKeys).catch(() => {
-          // Best-effort idle cleanup
-        });
+        void (async () => {
+          try {
+            const snapshotDbs = await loadAllSafetySnapshotDbs();
+            if (!active) return;
+            const activeKeys = collectActiveMediaBlobKeys(targetDb, snapshotDbs);
+            await pruneUnusedMediaBlobs(activeKeys);
+          } catch {
+            // Best-effort idle cleanup
+          }
+        })();
       };
       const win = window as Window & {
         requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
@@ -733,18 +837,16 @@ export default function App() {
 
       if (stored) {
         let nextDb = stored;
-        const needsMagus = !stored.stories.some(
-          (s) => s.templateOrigin === MAGUS_SEED_ORIGIN,
-        );
-        const needsLotmBook1 = !stored.stories.some(
-          (s) => s.templateOrigin === LOTM_BOOK1_SEED_ORIGIN,
-        );
+        const needsMagus = !isSeedStorySuppressed(stored, MAGUS_SEED_ORIGIN);
+        const needsLotmBook1 = !isSeedStorySuppressed(stored, LOTM_BOOK1_SEED_ORIGIN);
+        const needsGoldenKamuy = !isSeedStorySuppressed(stored, GOLDEN_KAMUY_SEED_ORIGIN);
 
-        if (needsMagus || needsLotmBook1) {
+        if (needsMagus || needsLotmBook1 || needsGoldenKamuy) {
           const seedMod = await import('./data/seedAndFixtures');
           if (!active) return;
           if (needsMagus) nextDb = seedMod.seedMagusOfTheLibraryIntoDb(nextDb);
           if (needsLotmBook1) nextDb = seedMod.seedLotmBook1CompleteIntoDb(nextDb);
+          if (needsGoldenKamuy) nextDb = seedMod.seedGoldenKamuyIntoDb(nextDb);
         }
 
         nextDb = applySeedStoryAppearances(nextDb);
@@ -813,16 +915,20 @@ export default function App() {
     };
   }, []);
 
-  // Persist to IndexedDB on change (debounced 350ms, flushed immediately on pagehide/beforeunload)
+  // Persist to IndexedDB on change (350ms for edits, 1400ms for chapter-only scrubs; flushed immediately on pagehide/beforeunload)
+  const chapterScrubSaveRef = useRef(false);
   useEffect(() => {
     if (!hydrated) return;
     if (suppressNextSaveRef.current) {
       suppressNextSaveRef.current = false;
+      chapterScrubSaveRef.current = false;
       return;
     }
     if (db !== lastPulledDbRef.current) {
       localModifiedThisSessionRef.current = true;
     }
+    const saveDelayMs = chapterScrubSaveRef.current ? 1400 : 350;
+    chapterScrubSaveRef.current = false;
     pendingSaveDbRef.current = db;
     const handle = window.setTimeout(() => {
       const toSave = pendingSaveDbRef.current;
@@ -831,7 +937,7 @@ export default function App() {
       saveDatabase(toSave).then(() => {
         notifyAndroidDbUpdated();
       });
-    }, 350);
+    }, saveDelayMs);
     return () => window.clearTimeout(handle);
   }, [db, hydrated]);
 
@@ -855,6 +961,7 @@ export default function App() {
   // --- Free Cross-Device Cloud Sync (Firebase Auth + Firestore, loaded asynchronously after boot) ---
   const applyPulledCloudResult = useCallback(
     (pulled: PullCloudResult, silent: boolean) => {
+      void captureSafetySnapshot(dbRef.current, 'Before Cloud Sync pull');
       const merged = reassembleDatabaseFromCloud(
         dbRef.current,
         pulled.workspace,
@@ -878,7 +985,7 @@ export default function App() {
         showToast('Loaded latest stories from cloud');
       }
     },
-    [showToast],
+    [captureSafetySnapshot, showToast],
   );
 
   const handleCloudPush = useCallback(
@@ -1142,6 +1249,7 @@ export default function App() {
   // --- Private GitHub Vault Sync (Free APK <-> PC Story + Image Sync) ---
   const applyPulledGitHubResult = useCallback(
     (res: GitHubVaultPullResult, silent = false) => {
+      void captureSafetySnapshot(dbRef.current, 'Before GitHub Vault pull');
       const merged = reassembleDatabaseFromGitHubVault(
         dbRef.current,
         res.workspace,
@@ -1171,14 +1279,14 @@ export default function App() {
         );
       }
     },
-    [showToast],
+    [captureSafetySnapshot, showToast],
   );
 
   const handleGitHubPush = useCallback(
     async (options?: { forceAll?: boolean; silent?: boolean }) => {
       const cfg = ghConfigRef.current;
       if (!cfg || ghOpInFlightRef.current) return;
-      const { ghMod } = await loadCloudRuntime();
+      const ghMod = await loadGitHubRuntime();
       ghOpInFlightRef.current = true;
       setGhSyncState('syncing');
       setGhError(null);
@@ -1211,6 +1319,9 @@ export default function App() {
           if (res.wroteStories > 0) {
             parts.push(`${res.wroteStories} ${res.wroteStories === 1 ? 'story' : 'stories'}`);
           }
+          if (res.deletedStories > 0) {
+            parts.push(`${res.deletedStories} removed`);
+          }
           if (res.uploadedImages > 0) {
             parts.push(`${res.uploadedImages} ${res.uploadedImages === 1 ? 'image' : 'images'} up`);
           }
@@ -1238,7 +1349,7 @@ export default function App() {
     async (silent = false) => {
       const cfg = ghConfigRef.current;
       if (!cfg || ghOpInFlightRef.current) return;
-      const { ghMod } = await loadCloudRuntime();
+      const ghMod = await loadGitHubRuntime();
       ghOpInFlightRef.current = true;
       setGhSyncState('syncing');
       setGhError(null);
@@ -1268,7 +1379,8 @@ export default function App() {
   const handleGitHubMerge = useCallback(async () => {
     const cfg = ghConfigRef.current;
     if (!cfg || ghOpInFlightRef.current) return;
-    const { ghMod } = await loadCloudRuntime();
+    void captureSafetySnapshot(dbRef.current, 'Before GitHub Vault merge');
+    const ghMod = await loadGitHubRuntime();
     ghOpInFlightRef.current = true;
     setGhSyncState('syncing');
     setGhError(null);
@@ -1319,7 +1431,7 @@ export default function App() {
         setGhError('Enter your repository as owner/repo (e.g. alex/chronicle-vault).');
         return false;
       }
-      const { ghMod } = await loadCloudRuntime();
+      const ghMod = await loadGitHubRuntime();
       ghOpInFlightRef.current = true;
       setGhSyncState('checking');
       setGhError(null);
@@ -1367,11 +1479,24 @@ export default function App() {
 
         const pulled = await ghMod.pullGitHubVaultSnapshot(finalConfig, (p) => setGhProgress(p));
         const activeRemoteStories = pulled.storyFiles.filter((s) => !s.deleted);
-        const remoteIds = new Set(activeRemoteStories.map((s) => s.storyId));
+        const remoteIds = new Set(pulled.storyFiles.map((s) => s.storyId));
+        const remoteSeedOrigins = new Set<string>([
+          ...(pulled.workspace?.settings?.dismissedSeedOrigins ?? []),
+          ...(pulled.workspace?.settings?.purgedStoryTombstones ?? [])
+            .map((t) => t.templateOrigin)
+            .filter((v): v is string => Boolean(v)),
+        ]);
+        for (const sf of pulled.storyFiles) {
+          const origin = resolveCanonicalSeedOrigin(sf.story);
+          if (origin) remoteSeedOrigins.add(origin);
+        }
         const localActiveStories = dbRef.current.stories.filter((s) => s.deletedAt === null);
-        const hasCustomUnsyncedStory = localActiveStories.some(
-          (s) => !remoteIds.has(s.id) && !initialSeedStoryIdsRef.current.has(s.id),
-        );
+        const hasCustomUnsyncedStory = localActiveStories.some((s) => {
+          if (remoteIds.has(s.id) || initialSeedStoryIdsRef.current.has(s.id)) return false;
+          const seedOrigin = resolveCanonicalSeedOrigin(s);
+          if (seedOrigin && remoteSeedOrigins.has(seedOrigin)) return false;
+          return true;
+        });
         const shouldAskUser = localModifiedThisSessionRef.current || hasCustomUnsyncedStory;
 
         const mediaEntries = Object.values(pulled.tracker.mediaKeys);
@@ -1404,7 +1529,7 @@ export default function App() {
   );
 
   const handleGitHubDisconnect = useCallback(() => {
-    void loadCloudRuntime().then(({ ghMod }) => {
+    void loadGitHubRuntime().then((ghMod) => {
       ghMod.clearGitHubVaultConfig();
       ghMod.setActiveGitHubVaultRuntime(null);
     });
@@ -1427,7 +1552,7 @@ export default function App() {
       if (!prev) return prev;
       const updated: GitHubVaultConfig = { ...prev, autoSync: next };
       ghConfigRef.current = updated;
-      void loadCloudRuntime().then(({ ghMod }) => {
+      void loadGitHubRuntime().then((ghMod) => {
         ghMod.saveGitHubVaultConfig(updated);
         ghMod.setActiveGitHubVaultRuntime(updated);
       });
@@ -1440,13 +1565,155 @@ export default function App() {
       if (!prev) return prev;
       const updated: GitHubVaultConfig = { ...prev, syncImages: next };
       ghConfigRef.current = updated;
-      void loadCloudRuntime().then(({ ghMod }) => {
+      void loadGitHubRuntime().then((ghMod) => {
         ghMod.saveGitHubVaultConfig(updated);
         ghMod.setActiveGitHubVaultRuntime(updated);
       });
       return updated;
     });
   }, []);
+
+  // Unified Story Bin, Deduplication & Multi-Provider Sync Helpers
+  // Keyed on stable story metadata so scrubbing viewChapter never re-scans all stories/entries
+  const storyMetadataSignature = db.stories
+    .map((s) => `${s.id}|${s.name}|${s.deletedAt ?? ''}|${s.templateOrigin ?? ''}`)
+    .join('\n');
+  const duplicateStoryCount = useMemo(
+    () => findDuplicateStoryGroups(dbRef.current).reduce((sum, g) => sum + g.duplicates.length, 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [storyMetadataSignature, db.entries, db.kinds],
+  );
+  const binnedStoryCount = useMemo(
+    () => dbRef.current.stories.filter((s) => s.deletedAt !== null).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [storyMetadataSignature],
+  );
+
+  const handleDeleteStory = useCallback(
+    (storyId: string) => {
+      const target = dbRef.current.stories.find((s) => s.id === storyId);
+      const retentionDays = dbRef.current.settings.binRetentionDays || 30;
+      setDb((prev) => softDeleteStoryInDb(prev, storyId));
+      showToast(`Moved "${target?.name ?? 'story'}" to ${retentionDays}-day Story Bin`);
+    },
+    [setDb, showToast],
+  );
+
+  const handleRestoreStory = useCallback(
+    (storyId: string) => {
+      const target = dbRef.current.stories.find((s) => s.id === storyId);
+      setDb((prev) => restoreStoryFromBinInDb(prev, storyId));
+      showToast(`Restored "${target?.name ?? 'story'}" from Story Bin`);
+    },
+    [setDb, showToast],
+  );
+
+  const handlePurgeStory = useCallback(
+    (storyId: string) => {
+      const target = dbRef.current.stories.find((s) => s.id === storyId);
+      setDb((prev) => permanentlyPurgeStoryFromDb(prev, storyId).db);
+      showToast(`Permanently deleted "${target?.name ?? 'story'}" (syncing removal to cloud & GitHub)`);
+    },
+    [setDb, showToast],
+  );
+
+  const handlePurgeAllDeletedStories = useCallback(() => {
+    const deletedIds = dbRef.current.stories
+      .filter((s) => s.deletedAt !== null)
+      .map((s) => s.id);
+    if (deletedIds.length === 0) return;
+    setDb((prev) => {
+      let next = prev;
+      for (const id of deletedIds) {
+        next = permanentlyPurgeStoryFromDb(next, id).db;
+      }
+      return next;
+    });
+    showToast(
+      `Permanently deleted ${deletedIds.length} ${
+        deletedIds.length === 1 ? 'story' : 'stories'
+      } from bin (syncing removal to cloud & GitHub)`,
+    );
+  }, [setDb, showToast]);
+
+  const handleDeduplicateStories = useCallback(
+    async (alsoSync = false) => {
+      const deduped = deduplicateDatabaseStories(dbRef.current, {
+        recordTombstones: true,
+      });
+      if (deduped.removedCount === 0) {
+        showToast('No duplicate stories found');
+        return;
+      }
+      dbRef.current = deduped.db;
+      setDbHistoryState({
+        present: deduped.db,
+        history: createEmptyHistory(),
+      });
+      showToast(
+        `Cleaned up ${deduped.removedCount} duplicate ${
+          deduped.removedCount === 1 ? 'story' : 'stories'
+        }${alsoSync ? ' — syncing cleanup…' : ''}`,
+      );
+      if (alsoSync) {
+        if (ghConfigRef.current) {
+          await handleGitHubPush({ forceAll: true, silent: true });
+          showToast(
+            `Removed ${deduped.removedCount} duplicate ${
+              deduped.removedCount === 1 ? 'story' : 'stories'
+            } locally and in GitHub`,
+          );
+        }
+      }
+    },
+    [handleGitHubPush, showToast],
+  );
+
+  const handleSyncAllConnected = useCallback(async () => {
+    const deduped = deduplicateDatabaseStories(dbRef.current, {
+      recordTombstones: true,
+    });
+    if (deduped.removedCount > 0) {
+      dbRef.current = deduped.db;
+      setDbHistoryState({
+        present: deduped.db,
+        history: createEmptyHistory(),
+      });
+    }
+    const syncedParts: string[] = [];
+    const tasks: Promise<void>[] = [];
+    if (ghConfigRef.current) {
+      syncedParts.push('stories on GitHub');
+      tasks.push(handleGitHubPush({ forceAll: ghSyncState === 'needs_choice', silent: true }));
+    }
+    if (driveConnected) {
+      syncedParts.push('images on Drive');
+      tasks.push(runDriveMediaSync({ silent: true }));
+    }
+    if (tasks.length === 0) return;
+    await Promise.all(tasks);
+    showToast(
+      deduped.removedCount > 0
+        ? `Cleaned ${deduped.removedCount} duplicate${deduped.removedCount === 1 ? '' : 's'} & synced ${syncedParts.join(' + ')}`
+        : `Synced ${syncedParts.join(' + ')}`,
+    );
+  }, [driveConnected, ghSyncState, handleGitHubPush, runDriveMediaSync, showToast]);
+
+  const handlePullAllConnected = useCallback(async () => {
+    const pulledParts: string[] = [];
+    const tasks: Promise<void>[] = [];
+    if (ghConfigRef.current) {
+      pulledParts.push('stories from GitHub');
+      tasks.push(handleGitHubPull(true));
+    }
+    if (driveConnected) {
+      pulledParts.push('images from Drive');
+      tasks.push(runDriveMediaSync({ silent: true }));
+    }
+    if (tasks.length === 0) return;
+    await Promise.all(tasks);
+    showToast(`Pulled latest ${pulledParts.join(' + ')}`);
+  }, [driveConnected, handleGitHubPull, runDriveMediaSync, showToast]);
 
   // Listen to Firebase Auth state & restore GitHub Vault on startup (loaded lazily after hydration)
   useEffect(() => {
@@ -1540,11 +1807,24 @@ export default function App() {
               return;
             }
             const activeRemoteStories = res.storyFiles.filter((s) => !s.deleted);
-            const remoteIds = new Set(activeRemoteStories.map((s) => s.storyId));
+            const remoteIds = new Set(res.storyFiles.map((s) => s.storyId));
+            const remoteSeedOrigins = new Set<string>([
+              ...(res.workspace?.settings?.dismissedSeedOrigins ?? []),
+              ...(res.workspace?.settings?.purgedStoryTombstones ?? [])
+                .map((t) => t.templateOrigin)
+                .filter((v): v is string => Boolean(v)),
+            ]);
+            for (const sf of res.storyFiles) {
+              const origin = resolveCanonicalSeedOrigin(sf.story);
+              if (origin) remoteSeedOrigins.add(origin);
+            }
             const localActiveStories = dbRef.current.stories.filter((s) => s.deletedAt === null);
-            const hasCustomUnsyncedStory = localActiveStories.some(
-              (s) => !remoteIds.has(s.id) && !initialSeedStoryIdsRef.current.has(s.id),
-            );
+            const hasCustomUnsyncedStory = localActiveStories.some((s) => {
+              if (remoteIds.has(s.id) || initialSeedStoryIdsRef.current.has(s.id)) return false;
+              const seedOrigin = resolveCanonicalSeedOrigin(s);
+              if (seedOrigin && remoteSeedOrigins.has(seedOrigin)) return false;
+              return true;
+            });
             const shouldAskUser = localModifiedThisSessionRef.current || hasCustomUnsyncedStory;
             const mediaEntries = Object.values(res.tracker.mediaKeys);
             setGhStoryCount(activeRemoteStories.length);
@@ -1582,85 +1862,25 @@ export default function App() {
         }
       });
 
-      unsub = authMod.onAuthStateChanged(firebaseMod.auth, async (user) => {
+      unsub = authMod.onAuthStateChanged(firebaseMod.auth, (user) => {
         if (!active) return;
         setCloudUser(user);
         setCloudAuthReady(true);
 
+        // Google Auth strictly powers private Google Drive image sync;
+        // stories sync exclusively via GitHub Vault so two clouds never collide.
         if (!user) {
           driveMod.resetDriveMediaCache();
           setDriveConnected(false);
           setDriveOrphans([]);
           setDriveRemoteCount(0);
           setDriveRemoteBytes(0);
-          cloudTrackerRef.current = createEmptyLocalSyncTracker();
           setCloudSyncState('signed_out');
-          setCloudConflictInfo(null);
-          setCloudError(null);
-          setCloudQuotaExceeded(false);
           return;
         }
 
-        cloudOpInFlightRef.current = true;
-        setCloudSyncState('checking');
-        setCloudError(null);
-        try {
-          const res = await syncMod.pullCloudSnapshot(user.uid);
-          if (!active) return;
-          const activeCloudStories = res.stories.filter((s) => !s.deleted);
-          const cloudStoryIds = new Set(activeCloudStories.map((s) => s.storyId));
-          setCloudStoryCount(activeCloudStories.length);
-
-          if (!res.hasCloudData) {
-            cloudTrackerRef.current = res.tracker;
-            const pushRes = await syncMod.pushCloudSnapshot(
-              user.uid,
-              cloudDeviceIdRef.current,
-              dbRef.current,
-              cloudTrackerRef.current,
-              { forceAll: true },
-            );
-            if (!active) return;
-            setCloudStoryCount(dbRef.current.stories.filter((s) => s.deletedAt === null).length);
-            setCloudLastSyncedAt(Date.now());
-            setCloudSyncState('synced');
-            if (pushRes.wroteAny) {
-              showToast('Backed up your Chronicle library to the cloud');
-            }
-            if (firebaseMod.getDriveAccessToken() && driveAutoSyncRef.current) {
-              void runDriveMediaSync({ silent: true });
-            }
-            return;
-          }
-
-          const localActiveStories = dbRef.current.stories.filter((s) => s.deletedAt === null);
-          const hasCustomUnsyncedStory = localActiveStories.some(
-            (s) => !cloudStoryIds.has(s.id) && !initialSeedStoryIdsRef.current.has(s.id),
-          );
-          const shouldAskUser = localModifiedThisSessionRef.current || hasCustomUnsyncedStory;
-
-          if (shouldAskUser) {
-            cloudTrackerRef.current = res.tracker;
-            setCloudConflictInfo({
-              cloudStoryCount: activeCloudStories.length,
-              cloudUpdatedAtMs: res.syncMeta?.updatedAtMs ?? Date.now(),
-              localStoryCount: localActiveStories.length,
-            });
-            setCloudSyncState('needs_choice');
-          } else {
-            applyPulledCloudResult(res, true);
-            if (firebaseMod.getDriveAccessToken() && driveAutoSyncRef.current) {
-              void runDriveMediaSync({ silent: true });
-            }
-          }
-        } catch (err) {
-          if (!active) return;
-          const quota = isCloudQuotaExceededError(err);
-          setCloudQuotaExceeded(quota);
-          setCloudError(formatCloudErrorMessage(err));
-          setCloudSyncState('error');
-        } finally {
-          cloudOpInFlightRef.current = false;
+        if (firebaseMod.getDriveAccessToken() && driveAutoSyncRef.current) {
+          void runDriveMediaSync({ silent: true });
         }
       });
     });
@@ -1672,91 +1892,7 @@ export default function App() {
       registerRemoteMediaResolver(null);
       registerMediaSavedListener(null);
     };
-  }, [applyPulledCloudResult, applyPulledGitHubResult, hydrated, runDriveMediaSync, showToast]);
-
-  // Live lightweight syncMeta listener for cross-device updates (1 tiny doc only!)
-  useEffect(() => {
-    if (
-      !hydrated ||
-      !cloudAuthReady ||
-      !cloudUser ||
-      !cloudAutoSync ||
-      cloudSyncState === 'needs_choice' ||
-      cloudSyncState === 'checking'
-    ) {
-      return;
-    }
-    let active = true;
-    let unsub: (() => void) | null = null;
-    void loadCloudRuntime().then(({ syncMod }) => {
-      if (!active) return;
-      unsub = syncMod.subscribeToCloudSyncMeta(
-        cloudUser.uid,
-        (meta) => {
-          if (!meta) return;
-          setCloudStoryCount(meta.storyCount);
-          if (
-            meta.syncRevision > cloudTrackerRef.current.syncRevision &&
-            meta.deviceId !== cloudDeviceIdRef.current &&
-            !cloudOpInFlightRef.current
-          ) {
-            void handleCloudPull(true).then(() => {
-              showToast('Synced latest changes from cloud');
-            });
-          }
-        },
-        (err) => {
-          const quota = isCloudQuotaExceededError(err);
-          setCloudQuotaExceeded(quota);
-          setCloudError(formatCloudErrorMessage(err));
-          setCloudSyncState('error');
-          if (quota) setCloudAutoSync(false);
-        },
-      );
-    });
-    return () => {
-      active = false;
-      unsub?.();
-    };
-  }, [
-    cloudAuthReady,
-    cloudAutoSync,
-    cloudSyncState,
-    cloudUser,
-    handleCloudPull,
-    hydrated,
-    setCloudAutoSync,
-    showToast,
-  ]);
-
-  // Debounced auto-push (3s) whenever local DB changes while signed in & auto-sync is enabled
-  useEffect(() => {
-    if (!hydrated || !cloudAuthReady || !cloudUser || !cloudAutoSync) return;
-    if (
-      cloudSyncState === 'needs_choice' ||
-      cloudSyncState === 'checking' ||
-      cloudSyncState === 'signed_out' ||
-      cloudQuotaExceeded
-    ) {
-      return;
-    }
-    if (db === lastPulledDbRef.current) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void handleCloudPush({ silent: true });
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [
-    db,
-    hydrated,
-    cloudAuthReady,
-    cloudUser,
-    cloudAutoSync,
-    cloudSyncState,
-    cloudQuotaExceeded,
-    handleCloudPush,
-  ]);
+  }, [applyPulledGitHubResult, hydrated, runDriveMediaSync]);
 
   // Debounced auto-push (3s) to Private GitHub Vault whenever local DB changes
   useEffect(() => {
@@ -1789,7 +1925,7 @@ export default function App() {
       if (now - ghLastFocusCheckRef.current < 15000) return;
       ghLastFocusCheckRef.current = now;
 
-      void loadCloudRuntime().then(async ({ ghMod }) => {
+      void loadGitHubRuntime().then(async (ghMod) => {
         const cfg = ghConfigRef.current;
         if (!cfg || ghOpInFlightRef.current) return;
         try {
@@ -1950,41 +2086,41 @@ export default function App() {
     }
   }, [effectiveMotion, db.settings.motion?.respectSystemReducedMotion]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+K for Search, Cmd/Ctrl+Z for Back/Undo, Cmd/Ctrl+Shift+Z or Ctrl+Y for Forward/Redo
+  // Track real edits for the gentle, dismissible backup/sync reminder
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const key = e.key.toLowerCase();
-      if (key === 'k') {
-        e.preventDefault();
-        setSearchOpen((v) => !v);
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      const isEditable =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-      if (isEditable) return;
+    const seq = dbHistoryState.commitSeq ?? 0;
+    if (seq > lastTrackedCommitSeqRef.current) {
+      lastTrackedCommitSeqRef.current = seq;
+      setBackupNudgeState(recordBackupNudgeEdit());
+    } else if (seq === 0) {
+      lastTrackedCommitSeqRef.current = 0;
+    }
+  }, [dbHistoryState.commitSeq]);
 
-      if (key === 'z' && !e.shiftKey) {
-        if (canUndo) {
-          e.preventDefault();
-          handleUndo();
-        }
-      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
-        if (canRedo) {
-          e.preventDefault();
-          handleRedo();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canUndo, canRedo, handleUndo, handleRedo]);
+  // Reset backup reminder whenever Cloud Sync or GitHub Vault completes a sync
+  useEffect(() => {
+    const latestSync = Math.max(cloudLastSyncedAt ?? 0, ghLastSyncedAt ?? 0);
+    if (latestSync > lastTrackedSyncTsRef.current) {
+      lastTrackedSyncTsRef.current = latestSync;
+      setBackupNudgeState(resetBackupNudgeAfterSave());
+    }
+  }, [cloudLastSyncedAt, ghLastSyncedAt]);
+
+  const backupNudge = useMemo(() => {
+    const latestSyncAt = Math.max(cloudLastSyncedAt ?? 0, ghLastSyncedAt ?? 0) || null;
+    return evaluateBackupNudge({
+      editsSinceBackup: backupNudgeState.editsSinceBackup,
+      lastBackupAt: db.settings.lastBackupAt ?? null,
+      lastSyncAt: latestSyncAt,
+      dismissedUntil: backupNudgeState.dismissedUntil,
+    });
+  }, [
+    backupNudgeState.editsSinceBackup,
+    backupNudgeState.dismissedUntil,
+    db.settings.lastBackupAt,
+    cloudLastSyncedAt,
+    ghLastSyncedAt,
+  ]);
 
   // Active Story slices
   const activeStory = useMemo<Story>(() => {
@@ -1995,7 +2131,7 @@ export default function App() {
   const storyKinds = useMemo(
     () =>
       db.kinds
-        .filter((k) => k.storyId === activeStory.id)
+        .filter((k) => k.storyId === activeStory.id && !k.deletedAt)
         .sort((a, b) => a.sort - b.sort),
     [db.kinds, activeStory.id],
   );
@@ -2035,7 +2171,7 @@ export default function App() {
 
   const otherStoryEntries = useMemo(() => {
     const storyNameById = new Map(
-      db.stories
+      dbRef.current.stories
         .filter((s) => s.deletedAt === null && s.id !== activeStory.id)
         .map((s) => [s.id, s.name]),
     );
@@ -2048,7 +2184,8 @@ export default function App() {
       if (storyName && kind) out.push({ entry: e, kind, storyName });
     }
     return out;
-  }, [db.stories, db.kinds, db.entries, activeStory.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storyMetadataSignature, db.kinds, db.entries, activeStory.id]);
 
   // Compiled StoryIndex (fast memoized projection)
   const index = useMemo(
@@ -2523,6 +2660,7 @@ export default function App() {
     (chapter: UnitNumber, liveFollow: boolean) => {
       const clamped = clampChapterForSpoilerLock(activeStory, chapter);
       const ws = getEffectiveWorkspaceSettings(activeStory);
+      chapterScrubSaveRef.current = true;
       updateActiveStory({
         viewChapter: clamped,
         liveFollow: ws.spoilerLocked ? false : liveFollow,
@@ -3728,6 +3866,48 @@ export default function App() {
     ],
   );
 
+  const handleAttachBatchPortraits = useCallback(
+    async (
+      items: Array<{
+        kindId: string;
+        name: string;
+        file: File;
+        caption: string;
+        chapter: UnitNumber;
+        cropped?: CompressedImageResult;
+      }>,
+    ) => {
+      if (items.length === 0) return;
+      const maxPx = dbRef.current.settings.mediaMaxPortraitPx || 512;
+      const quality = dbRef.current.settings.mediaQuality || 0.82;
+      for (const item of items) {
+        const norm = normalizeName(item.name);
+        const target = dbRef.current.entries.find(
+          (e) =>
+            e.storyId === activeStory.id &&
+            e.deletedAt === null &&
+            e.kindId === item.kindId &&
+            normalizeName(e.name) === norm,
+        );
+        if (!target) continue;
+        try {
+          const compressed =
+            item.cropped ?? (await compressImageFile(item.file, { maxPx, quality }));
+          await handleSavePortrait(target.id, {
+            compressed,
+            chapter: item.chapter,
+            caption: item.caption,
+            focalX: 50,
+            focalY: 35,
+          });
+        } catch {
+          // Ignore individual image compression failure
+        }
+      }
+    },
+    [activeStory.id, handleSavePortrait],
+  );
+
   const handleDeletePortrait = useCallback(
     (mediaId: string) => {
       const now = Date.now();
@@ -4248,6 +4428,125 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [setChromeHidden]);
 
+  // Global desktop keyboard shortcuts (Search, Undo/Redo, Chapter Scrub, Quick Capture, Back/Forward, Help ?)
+  useEffect(() => {
+    const hasBlockingModal =
+      captureModal.open ||
+      searchOpen ||
+      shortcutsOpen ||
+      cloudModalOpen ||
+      appearanceDrawerOpen ||
+      storySwitcherOpen ||
+      Boolean(capturePortraitModal) ||
+      Boolean(pendingCoverCrop) ||
+      Boolean(peekEntryId);
+
+    const stepChapterBy = (delta: number) => {
+      const maxCh = getEffectiveMaxChapter(activeStory, index);
+      const baseCh = route === 'chapter' ? openChapterNum : activeStory.viewChapter;
+      const nextCh = clampChapterForSpoilerLock(
+        activeStory,
+        Math.max(0, Math.min(maxCh, baseCh + delta)),
+      );
+      if (nextCh === baseCh) return;
+      handleChangeViewChapter(nextCh, false);
+      if (route === 'chapter') {
+        setOpenChapterNum(nextCh);
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = resolveGlobalShortcut(e, {
+        isEditableTarget: isEditableKeyboardTarget(e.target),
+        hasBlockingModal,
+      });
+      if (!action) return;
+
+      switch (action) {
+        case 'toggle_search':
+          e.preventDefault();
+          setSearchOpen((v) => !v);
+          break;
+        case 'undo':
+          if (canUndo) {
+            e.preventDefault();
+            handleUndo();
+          }
+          break;
+        case 'redo':
+          if (canRedo) {
+            e.preventDefault();
+            handleRedo();
+          }
+          break;
+        case 'open_shortcuts':
+          e.preventDefault();
+          setShortcutsOpen(true);
+          break;
+        case 'open_capture':
+          e.preventDefault();
+          setCaptureModal({
+            open: true,
+            chapter: route === 'chapter' ? openChapterNum : activeStory.viewChapter,
+          });
+          break;
+        case 'chapter_prev':
+          e.preventDefault();
+          stepChapterBy(-1);
+          break;
+        case 'chapter_next':
+          e.preventDefault();
+          stepChapterBy(1);
+          break;
+        case 'chapter_prev_10':
+          e.preventDefault();
+          stepChapterBy(-10);
+          break;
+        case 'chapter_next_10':
+          e.preventDefault();
+          stepChapterBy(10);
+          break;
+        case 'nav_back':
+          if (canNavBack) {
+            e.preventDefault();
+            handleNavBack();
+          }
+          break;
+        case 'nav_forward':
+          if (canNavForward) {
+            e.preventDefault();
+            handleNavForward();
+          }
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    captureModal.open,
+    searchOpen,
+    shortcutsOpen,
+    cloudModalOpen,
+    appearanceDrawerOpen,
+    storySwitcherOpen,
+    capturePortraitModal,
+    pendingCoverCrop,
+    peekEntryId,
+    activeStory,
+    index,
+    route,
+    openChapterNum,
+    handleChangeViewChapter,
+    canUndo,
+    canRedo,
+    handleUndo,
+    handleRedo,
+    canNavBack,
+    canNavForward,
+    handleNavBack,
+    handleNavForward,
+  ]);
+
   const navItems = useMemo(() => {
     const items: Array<{
       id: AppRoute;
@@ -4325,8 +4624,123 @@ export default function App() {
     return ordered.length > 0 ? ordered : navItems;
   }, [activeStory.navConfig?.desktopTabs, navItems]);
 
+  const memoizedSidebarNav = useMemo(() => {
+    const sidebarSections: ReadonlyArray<{
+      key: 'explore' | 'record' | 'workshop';
+      label: string;
+    }> = [
+      { key: 'explore', label: 'Explore' },
+      { key: 'record', label: 'Record' },
+      { key: 'workshop', label: 'Workshop' },
+    ];
+    const isItemActive = (itemId: AppRoute) =>
+      route === itemId ||
+      (itemId === 'library' && (route === 'entry' || route === 'chapter')) ||
+      (itemId === 'console' && route === 'dump');
+    const toggleSidebarGroup = (key: 'explore' | 'record' | 'workshop') => {
+      setCollapsedSidebarGroups((prev) => ({
+        ...prev,
+        [key]: !prev[key],
+      }));
+    };
+    return (
+      <nav className="flex flex-col w-full" aria-label="Primary navigation">
+        {sidebarSections.map((section, sectionIdx) => {
+          const sectionItems = desktopNavItems.filter((item) => item.group === section.key);
+          if (sectionItems.length === 0) return null;
+          const isGroupCollapsed = !sidebarCollapsed && Boolean(collapsedSidebarGroups[section.key]);
+          const groupHasActive = sectionItems.some((item) => isItemActive(item.id));
+          const groupBadgeSum = sectionItems.reduce((sum, item) => sum + (item.badge ?? 0), 0);
+
+          return (
+            <div
+              key={section.key}
+              className={`flex flex-col gap-0.5 ${
+                sectionIdx > 0
+                  ? sidebarCollapsed
+                    ? 'mt-2.5 pt-2.5 border-t border-[var(--border)]/80 items-center'
+                    : 'mt-3 pt-3 border-t border-[var(--border)]/75'
+                  : ''
+              }`}
+            >
+              {!sidebarCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => toggleSidebarGroup(section.key)}
+                  aria-expanded={!isGroupCollapsed}
+                  className="group mb-1 flex items-center justify-between gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-[var(--surface-subtle)]/70 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    {isGroupCollapsed ? (
+                      <ChevronRight className="h-3 w-3 text-[var(--ink-muted)]/75 shrink-0" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 text-[var(--ink-muted)]/75 shrink-0" />
+                    )}
+                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.09em] text-[var(--ink-muted)] group-hover:text-[var(--ink)] transition-colors">
+                      {section.label}
+                    </span>
+                    {isGroupCollapsed && groupHasActive && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0"
+                        aria-label="Active section"
+                      />
+                    )}
+                  </span>
+                  <span className="text-[10px] font-mono-code tabular-nums text-[var(--ink-muted)]/75">
+                    {isGroupCollapsed && groupBadgeSum > 0
+                      ? `${groupBadgeSum}`
+                      : isGroupCollapsed
+                        ? `${sectionItems.length}`
+                        : ''}
+                  </span>
+                </button>
+              )}
+
+              {!isGroupCollapsed &&
+                sectionItems.map((item) => {
+                  const active = isItemActive(item.id);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      title={sidebarCollapsed ? `${section.label} · ${item.label}` : undefined}
+                      onClick={() => handleNavigateRoute(item.id)}
+                      className={`relative flex items-center rounded-lg border transition-all cursor-pointer ${
+                        sidebarCollapsed
+                          ? 'justify-center p-2 w-10'
+                          : 'justify-between px-2.5 py-1.5 text-[13.5px]'
+                      } ${
+                        active
+                          ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] font-semibold shadow-[var(--shadow-card)]'
+                          : 'border-transparent text-[var(--ink-muted)] font-medium hover:bg-[var(--surface-subtle)]/80 hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2.5 min-w-0">
+                        <span className={active ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)]'}>
+                          {item.icon}
+                        </span>
+                        {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                      </span>
+                      {!sidebarCollapsed && item.badge !== undefined && (
+                        <span className="text-xs font-mono-code font-semibold tabular-nums text-[var(--accent)]">
+                          {item.badge}
+                        </span>
+                      )}
+                      {sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
+                        <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+          );
+        })}
+      </nav>
+    );
+  }, [desktopNavItems, route, sidebarCollapsed, collapsedSidebarGroups, setCollapsedSidebarGroups, handleNavigateRoute]);
+
   const otherStoriesWithMemory = useMemo(() => {
-    return db.stories
+    return dbRef.current.stories
       .filter((s) => s.deletedAt === null && s.id !== activeStory.id)
       .map((s) => ({
         id: s.id,
@@ -4335,7 +4749,8 @@ export default function App() {
         learnedCount: Object.keys(s.mathMemory?.tokenRelationWeights ?? {}).length,
       }))
       .filter((s) => s.learnedCount > 0);
-  }, [db.stories, activeStory.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storyMetadataSignature, activeStory.id]);
 
   const showSlider =
     route === 'overview' ||
@@ -4474,6 +4889,366 @@ export default function App() {
     ],
   );
 
+  const collectBlobsForArchive = useCallback(
+    async (keys: Set<string>): Promise<ArchiveMediaBlob[]> => {
+      if (keys.size === 0) return [];
+      const stored = await listAllStoredBlobs();
+      const byKey = new Map(stored.map((b) => [b.key, b]));
+      const out: ArchiveMediaBlob[] = [];
+      for (const key of keys) {
+        const rec = byKey.get(key) ?? (await loadMediaBlob(key));
+        if (!rec?.blob) continue;
+        const buf = new Uint8Array(await rec.blob.arrayBuffer());
+        out.push({
+          key,
+          bytes: buf,
+          mimeType: rec.mimeType || rec.blob.type || 'image/webp',
+          width: rec.width,
+          height: rec.height,
+        });
+      }
+      return out;
+    },
+    [],
+  );
+
+  const handleExportFullZip = useCallback(async () => {
+    try {
+      const currentDb = dbRef.current;
+      const requiredKeys = collectActiveMediaBlobKeys(currentDb);
+      const blobs = await collectBlobsForArchive(requiredKeys);
+      const zipBytes = buildFullDatabaseZip(currentDb, blobs);
+      downloadBinaryFile(
+        `chronicle-complete-backup-${new Date().toISOString().slice(0, 10)}.zip`,
+        zipBytes,
+        'application/zip',
+      );
+      setDb((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          lastBackupAt: Date.now(),
+          lastBackupFormat: 'zip',
+        },
+      }));
+      setBackupNudgeState(resetBackupNudgeAfterSave());
+      setStorageErrorMsg(null);
+      showToast(
+        `Exported complete .zip backup (${blobs.length} image${blobs.length === 1 ? '' : 's'} included)`,
+      );
+    } catch {
+      showToast('Could not build complete .zip backup');
+    }
+  }, [collectBlobsForArchive, setDb, showToast]);
+
+  const handleExportSingleStoryZip = useCallback(async () => {
+    try {
+      const currentDb = dbRef.current;
+      const bundle = extractSingleStoryBundle(currentDb, activeStory.id);
+      if (!bundle) {
+        showToast('Could not find active story');
+        return;
+      }
+      const keys = collectStoryMediaBlobKeys(currentDb, activeStory.id);
+      const blobs = await collectBlobsForArchive(keys);
+      const zipBytes = buildSingleStoryZip(bundle, blobs);
+      const slug =
+        activeStory.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'story';
+      downloadBinaryFile(
+        `${slug}-story-backup-${new Date().toISOString().slice(0, 10)}.zip`,
+        zipBytes,
+        'application/zip',
+      );
+      setDb((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          lastBackupAt: Date.now(),
+          lastBackupFormat: 'story_zip',
+        },
+      }));
+      setBackupNudgeState(resetBackupNudgeAfterSave());
+      showToast(
+        `Exported "${activeStory.name}" (.zip with ${blobs.length} image${blobs.length === 1 ? '' : 's'})`,
+      );
+    } catch {
+      showToast('Could not export story .zip');
+    }
+  }, [activeStory.id, activeStory.name, collectBlobsForArchive, setDb, showToast]);
+
+  const handleExportSingleStoryJson = useCallback(async () => {
+    try {
+      const currentDb = dbRef.current;
+      const bundle = extractSingleStoryBundle(currentDb, activeStory.id);
+      if (!bundle) {
+        showToast('Could not find active story');
+        return;
+      }
+      const includeImages = currentDb.settings.mediaIncludeInExport === true;
+      let payload = bundle;
+      if (includeImages) {
+        const hydratedMedia = await Promise.all(
+          bundle.media.map(async (m) => {
+            if (m.deletedAt !== null || !m.blobKey || m.dataUrl) return m;
+            const stored = await loadMediaBlob(m.blobKey);
+            if (!stored) return m;
+            const dataUrl = await blobToDataUrl(stored.blob);
+            return { ...m, dataUrl };
+          }),
+        );
+        const hydratedMaps = await Promise.all(
+          bundle.storyMaps.map(async (sm) => {
+            if (sm.deletedAt !== null || !sm.imageBlobKey || sm.imageDataUrl) return sm;
+            const stored = await loadMediaBlob(sm.imageBlobKey);
+            if (!stored) return sm;
+            const imageDataUrl = await blobToDataUrl(stored.blob);
+            return { ...sm, imageDataUrl };
+          }),
+        );
+        payload = { ...bundle, media: hydratedMedia, storyMaps: hydratedMaps };
+      } else {
+        payload = {
+          ...bundle,
+          media: bundle.media.map((m) => (m.blobKey ? { ...m, dataUrl: '' } : m)),
+          storyMaps: bundle.storyMaps.map((sm) =>
+            sm.imageBlobKey ? { ...sm, imageDataUrl: undefined } : sm,
+          ),
+        };
+      }
+      const slug =
+        activeStory.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'story';
+      downloadTextFile(
+        `${slug}-story-${new Date().toISOString().slice(0, 10)}.json`,
+        JSON.stringify(payload, null, 2),
+      );
+      setDb((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          lastBackupAt: Date.now(),
+          lastBackupFormat: 'story_json',
+        },
+      }));
+      setBackupNudgeState(resetBackupNudgeAfterSave());
+      showToast(`Exported "${activeStory.name}" (.json)`);
+    } catch {
+      showToast('Could not export story JSON');
+    }
+  }, [activeStory.id, activeStory.name, setDb, showToast]);
+
+  const hydrateInlineMediaIntoStore = useCallback(
+    async (
+      mediaList: MediaItem[],
+      mapList: StoryMap[],
+    ): Promise<{ media: MediaItem[]; storyMaps: StoryMap[] }> => {
+      const cleanedMedia = await Promise.all(
+        mediaList.map(async (m) => {
+          if (isSafeImageDataUrl(m.dataUrl)) {
+            const key = m.blobKey || `portrait_${m.id}`;
+            try {
+              const blob = await dataUrlToBlob(m.dataUrl);
+              await saveMediaBlob(key, blob, {
+                mimeType: m.mimeType || blob.type || 'image/webp',
+                width: m.width ?? 0,
+                height: m.height ?? 0,
+              });
+              return { ...m, blobKey: key, byteSize: blob.size, dataUrl: '' };
+            } catch {
+              return m;
+            }
+          }
+          if (m.dataUrl && m.dataUrl.startsWith('data:')) {
+            return { ...m, dataUrl: '' };
+          }
+          return m;
+        }),
+      );
+      const cleanedMaps = await Promise.all(
+        mapList.map(async (sm) => {
+          if (sm.imageDataUrl && isSafeImageDataUrl(sm.imageDataUrl)) {
+            const key = sm.imageBlobKey || `map_${sm.id}`;
+            try {
+              const blob = await dataUrlToBlob(sm.imageDataUrl);
+              await saveMediaBlob(key, blob, {
+                mimeType: blob.type || 'image/webp',
+                width: sm.imageWidth ?? 0,
+                height: sm.imageHeight ?? 0,
+              });
+              return {
+                ...sm,
+                imageBlobKey: key,
+                imageByteSize: blob.size,
+                imageDataUrl: undefined,
+              };
+            } catch {
+              return sm;
+            }
+          }
+          if (sm.imageDataUrl && sm.imageDataUrl.startsWith('data:')) {
+            return { ...sm, imageDataUrl: undefined };
+          }
+          return sm;
+        }),
+      );
+      return { media: cleanedMedia, storyMaps: cleanedMaps };
+    },
+    [],
+  );
+
+  const handleImportJsonText = useCallback(
+    async (jsonText: string) => {
+      try {
+        const parsed = JSON.parse(jsonText) as unknown;
+
+        // 1. Single-story JSON bundle -> non-destructive merge into existing library
+        if (isSingleStoryBundle(parsed)) {
+          await captureSafetySnapshot(dbRef.current, `Before importing story "${parsed.story.name}"`);
+          const { media, storyMaps } = await hydrateInlineMediaIntoStore(
+            parsed.media,
+            parsed.storyMaps ?? [],
+          );
+          const mergedRes = mergeSingleStoryBundleIntoDb(dbRef.current, {
+            ...parsed,
+            media,
+            storyMaps,
+          });
+          setDb(mergedRes.db);
+          setSelectedKindId(null);
+          navigateTo('library');
+          notifyAllMediaKeys();
+          showToast(
+            mergedRes.importedAsCopy
+              ? `Imported "${parsed.story.name}" as a new copy (existing stories kept)`
+              : `Imported "${parsed.story.name}" into your library`,
+          );
+          return;
+        }
+
+        // 2. Full database JSON -> migrate & normalize safely (v1..v4+)
+        const migrated = migrateAndNormalizeDatabase(parsed, dbRef.current.settings);
+        if (!migrated.db) {
+          showToast(migrated.error || 'Invalid backup file format');
+          return;
+        }
+        await captureSafetySnapshot(dbRef.current, 'Before JSON backup import');
+        const { media, storyMaps } = await hydrateInlineMediaIntoStore(
+          migrated.db.media,
+          migrated.db.storyMaps ?? [],
+        );
+        const finalDb: ChronicleDatabase = {
+          ...migrated.db,
+          userTemplates:
+            migrated.db.userTemplates.length > 0
+              ? migrated.db.userTemplates
+              : dbRef.current.userTemplates,
+          userKindPresets:
+            (migrated.db.userKindPresets?.length ?? 0) > 0
+              ? migrated.db.userKindPresets
+              : dbRef.current.userKindPresets,
+          userRelationPresets:
+            (migrated.db.userRelationPresets?.length ?? 0) > 0
+              ? migrated.db.userRelationPresets
+              : dbRef.current.userRelationPresets,
+          media,
+          storyMaps,
+        };
+        setDb(finalDb);
+        setSelectedKindId(null);
+        navigateTo('library');
+        notifyAllMediaKeys();
+        showToast(
+          migrated.repairs.length > 0
+            ? `Restored backup (${migrated.repairs.length} compatibility repair${migrated.repairs.length === 1 ? '' : 's'})`
+            : 'Restored Chronicle backup',
+        );
+      } catch {
+        showToast('Could not parse JSON backup');
+      }
+    },
+    [captureSafetySnapshot, hydrateInlineMediaIntoStore, navigateTo, setDb, showToast],
+  );
+
+  const handleImportBackupFile = useCallback(
+    async (file: File) => {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.json')) {
+        const text = await file.text();
+        await handleImportJsonText(text);
+        return;
+      }
+
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        // Detect PKZIP magic bytes (PK\x03\x04) even if filename lacks .zip
+        const isZip =
+          lower.endsWith('.zip') ||
+          (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b);
+        if (!isZip) {
+          const text = new TextDecoder().decode(bytes);
+          await handleImportJsonText(text);
+          return;
+        }
+
+        const parsed = await parseBackupZip(bytes);
+        if (parsed.scope === 'story' && parsed.storyBundle) {
+          await captureSafetySnapshot(
+            dbRef.current,
+            `Before importing story "${parsed.storyBundle.story.name}"`,
+          );
+          const mergedRes = mergeSingleStoryBundleIntoDb(dbRef.current, parsed.storyBundle);
+          for (const item of parsed.mediaBlobs) {
+            const targetKey = mergedRes.blobKeyRemap.get(item.key) ?? item.key;
+            const blob = new Blob([item.bytes.buffer as ArrayBuffer], { type: item.mimeType });
+            await saveMediaBlob(targetKey, blob, {
+              mimeType: item.mimeType,
+              width: item.width ?? 0,
+              height: item.height ?? 0,
+            });
+          }
+          setDb(mergedRes.db);
+          setSelectedKindId(null);
+          navigateTo('library');
+          notifyAllMediaKeys();
+          showToast(
+            mergedRes.importedAsCopy
+              ? `Imported "${parsed.storyBundle.story.name}" as a copy (${parsed.mediaBlobs.length} images)`
+              : `Imported "${parsed.storyBundle.story.name}" (${parsed.mediaBlobs.length} images)`,
+          );
+          return;
+        }
+
+        if (parsed.scope === 'full' && parsed.database) {
+          await captureSafetySnapshot(dbRef.current, 'Before ZIP backup import');
+          for (const item of parsed.mediaBlobs) {
+            const blob = new Blob([item.bytes.buffer as ArrayBuffer], { type: item.mimeType });
+            await saveMediaBlob(item.key, blob, {
+              mimeType: item.mimeType,
+              width: item.width ?? 0,
+              height: item.height ?? 0,
+            });
+          }
+          setDb(parsed.database);
+          setSelectedKindId(null);
+          navigateTo('library');
+          notifyAllMediaKeys();
+          showToast(
+            `Restored complete .zip backup (${parsed.mediaBlobs.length} image${parsed.mediaBlobs.length === 1 ? '' : 's'})`,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not read backup archive';
+        showToast(msg);
+      }
+    },
+    [captureSafetySnapshot, handleImportJsonText, navigateTo, setDb, showToast],
+  );
+
   if (!hydrated) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--canvas)] text-[var(--ink)]">
@@ -4551,6 +5326,15 @@ export default function App() {
           onOpenDumpInApp={() => openInMainApp('dump')}
           onOpenEntryInApp={(id) => openInMainApp('entry', id)}
           onOpenOverlaySettings={() => openInMainApp('settings')}
+          onOpenPortraitModal={(entryId, ch) =>
+            setCapturePortraitModal({ entryId, chapter: ch })
+          }
+          onAttachBatchPortraits={handleAttachBatchPortraits}
+          capturePresets={activeStory.capturePresets ?? []}
+          onSaveCapturePresets={(presets: CapturePreset[]) =>
+            updateActiveStory({ capturePresets: presets })
+          }
+          organicActions={organicActions}
           onOpenFullApp={() => openInMainApp('library')}
           onCollapseStandalone={() => {
             const bridge = getAndroidBridge();
@@ -4564,6 +5348,52 @@ export default function App() {
           }}
         />
         </Suspense>
+
+        {capturePortraitModal && (() => {
+          const pEntry = storyEntries.find(
+            (e) => e.id === capturePortraitModal.entryId && e.deletedAt === null,
+          );
+          const pKind = pEntry ? storyKinds.find((k) => k.id === pEntry.kindId) : null;
+          if (!pEntry || !pKind) return null;
+          const allForEntry = storyMedia.filter(
+            (m) => m.entryId === pEntry.id && m.deletedAt === null,
+          );
+          const visibleForEntry = allForEntry.filter(
+            (m) => m.chapter === 0 || m.chapter <= activeStory.viewChapter,
+          );
+          const hiddenFutureCount = allForEntry.length - visibleForEntry.length;
+          const snapForEntry = getEntrySnapshot(
+            index,
+            new Map(storyEntries.map((e) => [e.id, e])),
+            new Map(storyKinds.map((k) => [k.id, k])),
+            pEntry.id,
+            activeStory.viewChapter,
+          );
+          return (
+            <Suspense fallback={null}>
+              <PortraitModal
+                open={true}
+                onClose={() => setCapturePortraitModal(null)}
+                story={activeStory}
+                entry={pEntry}
+                kind={pKind}
+                entryMedia={visibleForEntry}
+                activeMediaId={snapForEntry?.pictureId ?? null}
+                initialChapter={capturePortraitModal.chapter}
+                hiddenFutureCount={hiddenFutureCount}
+                settings={db.settings}
+                onSavePortrait={async (payload) => {
+                  await handleSavePortrait(pEntry.id, payload);
+                }}
+                onDeletePortrait={handleDeletePortrait}
+                onJumpToChapter={(ch) => {
+                  setCapturePortraitModal(null);
+                  handleChangeViewChapter(ch, false);
+                }}
+              />
+            </Suspense>
+          );
+        })()}
 
         {undoBanner && (
           <div className="fixed bottom-3 left-1/2 z-50 -translate-x-1/2 flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--ink)] px-3 py-2 text-xs font-medium text-[var(--canvas)] shadow-xl max-w-[92vw]">
@@ -4611,7 +5441,7 @@ export default function App() {
         </button>
       )}
       {/* Top Application Header */}
-      <header hidden={chromeHidden} className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--surface)]/92 backdrop-blur-md">
+      <header hidden={chromeHidden} className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--surface)]/95">
         <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-5">
           {/* Brand + Story Switcher (sidebar is desktop-only; mobile navigates via bottom bar) */}
           <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
@@ -4715,20 +5545,27 @@ export default function App() {
               <Palette className="h-3.5 w-3.5" />
             </button>
 
-            {/* Free Cross-Device Cloud Sync Button */}
+            {/* Unified Sync Button (Stories on GitHub + Images on Google Drive) */}
             {(() => {
-              const anySyncConnected = Boolean(ghConfig || cloudUser);
-              const primaryState: CloudSyncState = ghConfig ? ghSyncState : cloudSyncState;
-              const providerLabel = ghConfig ? 'GitHub Vault' : 'Cloud Sync';
+              const anySyncConnected = Boolean(ghConfig || driveConnected);
+              const isBusySync =
+                ghSyncState === 'syncing' || ghSyncState === 'checking' || driveSyncing;
+              const hasError = ghSyncState === 'error' || Boolean(driveError);
+              const providerLabel =
+                ghConfig && driveConnected
+                  ? 'GitHub + Drive'
+                  : ghConfig
+                    ? 'GitHub Vault'
+                    : 'Google Drive';
               return (
                 <button
                   type="button"
                   onClick={() => setCloudModalOpen(true)}
-                  aria-label="Cloud Sync"
+                  aria-label="Sync"
                   title={
                     anySyncConnected
-                      ? `${providerLabel} (${primaryState === 'synced' ? 'Up to date' : primaryState === 'syncing' || primaryState === 'checking' ? 'Syncing…' : primaryState === 'needs_choice' ? 'Choose vault or local copy' : primaryState === 'error' ? 'Sync paused' : 'Connected'})`
-                      : 'Cloud Sync (Sync APK & PC for free)'
+                      ? `${providerLabel} (${isBusySync ? 'Syncing…' : ghSyncState === 'needs_choice' ? 'Choose vault or local copy' : hasError ? 'Sync issue' : 'Up to date'})`
+                      : 'Sync (GitHub stories + Google Drive images)'
                   }
                   className="relative inline-flex items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--canvas)]/75 p-1.5 sm:px-2 sm:py-1.5 text-[var(--ink-muted)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] transition-colors cursor-pointer"
                 >
@@ -4737,21 +5574,22 @@ export default function App() {
                     <span
                       aria-hidden="true"
                       className={`absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface)] ${
-                        primaryState === 'synced'
-                          ? 'bg-emerald-500'
-                          : primaryState === 'syncing' || primaryState === 'checking'
+                        isBusySync
                           ? 'bg-[var(--accent)] animate-pulse'
-                          : primaryState === 'needs_choice'
+                          : ghSyncState === 'needs_choice'
                           ? 'bg-amber-500'
-                          : primaryState === 'error'
+                          : hasError
                           ? 'bg-red-500'
-                          : 'bg-[var(--ink-muted)]'
+                          : 'bg-emerald-500'
                       }`}
                     />
                   )}
                 </button>
               );
             })()}
+
+            {/* In-App PWA Install Prompt (hidden automatically once installed) */}
+            <PWAInstallButton compact />
 
             {/* Search Button */}
             <button
@@ -4789,128 +5627,40 @@ export default function App() {
         </div>
       </header>
 
+      {/* High-visibility Storage Write Error Alert (never fail silently when browser storage is full/blocked) */}
+      {storageErrorMsg && (
+        <div
+          role="alert"
+          className="border-b border-red-500/40 bg-red-600/12 px-4 py-2.5 text-xs text-red-950 dark:text-red-100"
+        >
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">{storageErrorMsg}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  void handleExportFullZip();
+                }}
+                className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 cursor-pointer"
+              >
+                Download Emergency Backup (.zip)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStorageErrorMsg(null)}
+                aria-label="Dismiss storage warning"
+                className="rounded-md px-2 py-1 text-[11px] font-medium hover:bg-red-500/15 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Responsive Workspace: Persistent 3-Group Left Sidebar (md+) + Content */}
       <div className="mx-auto flex w-full max-w-[1440px] flex-1 min-h-0">
         {(() => {
-          const sidebarSections: ReadonlyArray<{
-            key: 'explore' | 'record' | 'workshop';
-            label: string;
-          }> = [
-            { key: 'explore', label: 'Explore' },
-            { key: 'record', label: 'Record' },
-            { key: 'workshop', label: 'Workshop' },
-          ];
-
-          const isItemActive = (itemId: AppRoute) =>
-            route === itemId ||
-            (itemId === 'library' && (route === 'entry' || route === 'chapter')) ||
-            (itemId === 'console' && route === 'dump');
-
-          const toggleSidebarGroup = (key: 'explore' | 'record' | 'workshop') => {
-            setCollapsedSidebarGroups((prev) => ({
-              ...prev,
-              [key]: !prev[key],
-            }));
-          };
-
-          const renderSidebarNav = (isCompactRail: boolean, onSelectItem?: () => void) => (
-            <nav className="flex flex-col w-full" aria-label="Primary navigation">
-              {sidebarSections.map((section, sectionIdx) => {
-                const sectionItems = desktopNavItems.filter((item) => item.group === section.key);
-                if (sectionItems.length === 0) return null;
-                const isGroupCollapsed = !isCompactRail && Boolean(collapsedSidebarGroups[section.key]);
-                const groupHasActive = sectionItems.some((item) => isItemActive(item.id));
-                const groupBadgeSum = sectionItems.reduce((sum, item) => sum + (item.badge ?? 0), 0);
-
-                return (
-                  <div
-                    key={section.key}
-                    className={`flex flex-col gap-0.5 ${
-                      sectionIdx > 0
-                        ? isCompactRail
-                          ? 'mt-2.5 pt-2.5 border-t border-[var(--border)]/80 items-center'
-                          : 'mt-3 pt-3 border-t border-[var(--border)]/75'
-                        : ''
-                    }`}
-                  >
-                    {!isCompactRail && (
-                      <button
-                        type="button"
-                        onClick={() => toggleSidebarGroup(section.key)}
-                        aria-expanded={!isGroupCollapsed}
-                        className="group mb-1 flex items-center justify-between gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-[var(--surface-subtle)]/70 cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-1.5 min-w-0">
-                          {isGroupCollapsed ? (
-                            <ChevronRight className="h-3 w-3 text-[var(--ink-muted)]/75 shrink-0" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3 text-[var(--ink-muted)]/75 shrink-0" />
-                          )}
-                          <span className="text-[10.5px] font-semibold uppercase tracking-[0.09em] text-[var(--ink-muted)] group-hover:text-[var(--ink)] transition-colors">
-                            {section.label}
-                          </span>
-                          {isGroupCollapsed && groupHasActive && (
-                            <span
-                              className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0"
-                              aria-label="Active section"
-                            />
-                          )}
-                        </span>
-                        <span className="text-[10px] font-mono-code tabular-nums text-[var(--ink-muted)]/75">
-                          {isGroupCollapsed && groupBadgeSum > 0
-                            ? `${groupBadgeSum}`
-                            : isGroupCollapsed
-                              ? `${sectionItems.length}`
-                              : ''}
-                        </span>
-                      </button>
-                    )}
-
-                    {!isGroupCollapsed &&
-                      sectionItems.map((item) => {
-                        const active = isItemActive(item.id);
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            title={isCompactRail ? `${section.label} · ${item.label}` : undefined}
-                            onClick={() => {
-                              handleNavigateRoute(item.id);
-                              onSelectItem?.();
-                            }}
-                            className={`relative flex items-center rounded-lg border transition-all cursor-pointer ${
-                              isCompactRail
-                                ? 'justify-center p-2 w-10'
-                                : 'justify-between px-2.5 py-1.5 text-[13.5px]'
-                            } ${
-                              active
-                                ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] font-semibold shadow-[var(--shadow-card)]'
-                                : 'border-transparent text-[var(--ink-muted)] font-medium hover:bg-[var(--surface-subtle)]/80 hover:text-[var(--ink)]'
-                            }`}
-                          >
-                            <span className="inline-flex items-center gap-2.5 min-w-0">
-                              <span className={active ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)]'}>
-                                {item.icon}
-                              </span>
-                              {!isCompactRail && <span className="truncate">{item.label}</span>}
-                            </span>
-                            {!isCompactRail && item.badge !== undefined && (
-                              <span className="text-xs font-mono-code font-semibold tabular-nums text-[var(--accent)]">
-                                {item.badge}
-                              </span>
-                            )}
-                            {isCompactRail && item.badge !== undefined && item.badge > 0 && (
-                              <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                            )}
-                          </button>
-                        );
-                      })}
-                  </div>
-                );
-              })}
-            </nav>
-          );
-
           const renderArchivalFooter = () => {
             const latestCh = getEffectiveMaxChapter(activeStory, index);
             const activeCh = activeStory.liveFollow ? latestCh : activeStory.viewChapter;
@@ -4950,6 +5700,20 @@ export default function App() {
                         : `At ${formatUnitLabel(activeStory.vocabulary.unitShort, activeStory.viewChapter)} of ${latestCh}`}
                   </span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShortcutsOpen(true)}
+                  className="mt-1 pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                  title="View desktop keyboard shortcuts (?)"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Keyboard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Shortcuts
+                  </span>
+                  <kbd className="rounded border border-[var(--border)] bg-[var(--canvas)] px-1.5 py-0.5 font-mono-code text-[10px] leading-none text-[var(--ink-muted)]">
+                    ?
+                  </kbd>
+                </button>
               </div>
             );
           };
@@ -4984,7 +5748,7 @@ export default function App() {
                       )}
                     </button>
                   </div>
-                  {renderSidebarNav(sidebarCollapsed)}
+                  {memoizedSidebarNav}
                 </div>
 
                 {!sidebarCollapsed && renderArchivalFooter()}
@@ -5043,6 +5807,10 @@ export default function App() {
                 onUploadStoryCover={handleUploadStoryCover}
                 onRemoveStoryCover={handleRemoveStoryCover}
                 onOpenCompareDiff={() => handleOpenCompareDiff()}
+                backupNudge={backupNudge}
+                onDownloadFullZipBackup={() => void handleExportFullZip()}
+                onOpenCloudSync={() => setCloudModalOpen(true)}
+                onDismissBackupNudge={() => setBackupNudgeState(dismissBackupNudgeForDays())}
               />
             )}
 
@@ -5131,9 +5899,17 @@ export default function App() {
                 onSaveViews={(views: SavedLibraryView[]) =>
                   updateActiveStory({ savedViews: views })
                 }
-                onRunBulkFormulas={(script, chapter) => runQuickFormula(script, chapter, 'tap')}
+                onRunBulkFormulas={(script, chapter) => {
+                  if (script.split('\n').filter((l) => l.trim()).length >= 2) {
+                    void captureSafetySnapshot(dbRef.current, `Before bulk / CSV import (${activeStory.name})`);
+                  }
+                  runQuickFormula(script, chapter, 'tap');
+                }}
                 onSendEntriesToBatch={(entryIds) =>
                   setCaptureModal({ open: true, mode: 'batch', batchEntryIds: entryIds })
+                }
+                onOpenDraftsInBatch={(drafts, chapter) =>
+                  setCaptureModal({ open: true, mode: 'batch', chapter, batchDrafts: drafts })
                 }
                 onBulkTogglePin={(entryIds) => {
                   const setIds = new Set(entryIds);
@@ -5209,6 +5985,19 @@ export default function App() {
                   setCaptureModal({ open: true, formula, chapter })
                 }
                 onRunQuickFormula={(script, chapter) => runQuickFormula(script, chapter, 'tap')}
+                onUpdateEntryRoleHierarchy={(targetEntryId, tiers) =>
+                  commitDb(
+                    (prev) => ({
+                      ...prev,
+                      entries: prev.entries.map((e) =>
+                        e.id === targetEntryId ? { ...e, roleHierarchy: tiers } : e,
+                      ),
+                    }),
+                    tiers === null
+                      ? 'Reset organization role ladder'
+                      : 'Updated organization role ladder',
+                  )
+                }
                 onEditStatement={(statementId, formulaText, chapter) =>
                   setCaptureModal({
                     open: true,
@@ -5531,6 +6320,51 @@ export default function App() {
                 onBack={handleNavBack}
                 backLabel={backNavLabel}
                 onPeekEntry={(id) => setPeekEntryId(id)}
+                onNavigateChapter={(ch) => setOpenChapterNum(ch)}
+                onOpenCaptureAtChapter={(ch) =>
+                  setCaptureModal({
+                    open: true,
+                    chapter: ch,
+                  })
+                }
+                onOpenCastInBatch={(entryIds, ch) =>
+                  setCaptureModal({
+                    open: true,
+                    mode: 'batch',
+                    chapter: ch,
+                    batchEntryIds: entryIds,
+                  })
+                }
+                onEditStatement={(statementId, formulaText, ch) =>
+                  setCaptureModal({
+                    open: true,
+                    editingStatement: { statementId, formulaText, chapter: ch },
+                  })
+                }
+                onDeleteStatement={(statementId) => {
+                  commitDb((prev) => {
+                    const next = softDeleteStatement(prev, statementId, false);
+                    const deletedMediaIds = new Set(
+                      next.logs
+                        .filter(
+                          (l) =>
+                            l.deletedAt !== null && l.op === 'PICTURE' && l.payload.mediaId,
+                        )
+                        .map((l) => l.payload.mediaId!),
+                    );
+                    if (deletedMediaIds.size === 0) return next;
+                    const now = Date.now();
+                    return {
+                      ...next,
+                      media: next.media.map((m) =>
+                        deletedMediaIds.has(m.id) && m.deletedAt === null
+                          ? { ...m, deletedAt: now }
+                          : m,
+                      ),
+                    };
+                  }, 'Deleted log statement');
+                  showUndo('Moved log statement to Bin');
+                }}
                 onSaveChapterJournal={(ch, title, summary) => {
                   const parts = [`CHAPTER(${quoteString(title || `${activeStory.vocabulary.unitSingular} ${ch}`)}`];
                   if (summary.trim()) parts.push(`, summary: ${quoteString(summary.trim())}`);
@@ -5588,6 +6422,7 @@ export default function App() {
                   onOpenPortraitModal={(entryId, ch) =>
                     setCapturePortraitModal({ entryId, chapter: ch })
                   }
+                  onAttachBatchPortraits={handleAttachBatchPortraits}
                   organicActions={organicActions}
                   capturePresets={activeStory.capturePresets ?? []}
                   onSaveCapturePresets={(presets: CapturePreset[]) =>
@@ -5853,6 +6688,38 @@ export default function App() {
                     onClearPendingProposals={handleClearPendingProposals}
                     onOpenConsole={() => handleOpenConsoleTab('console')}
                     onPeekEntry={(id) => setPeekEntryId(id)}
+                    onOpenChapter={(ch) => handleOpenChapterPage(ch)}
+                    onConfirmTheory={(theory: TheoryRecord, ch: UnitNumber) => {
+                      if (!theory.confirmFormula) return;
+                      runQuickFormula(theory.confirmFormula, ch, 'tap');
+                      showToast(
+                        `Confirmed theory at ${formatUnitLabel(activeStory.vocabulary.unitShort, ch)}`,
+                      );
+                    }}
+                    onRefuteTheory={(theory: TheoryRecord, ch: UnitNumber, reason: string) => {
+                      const noteFormula =
+                        reason.trim() && theory.subjectRef
+                          ? buildRefutationNoteFormula(theory.subjectRef, reason, theory.summary)
+                          : null;
+                      if (theory.refuteUnlinkFormula) {
+                        const script = noteFormula
+                          ? `${theory.refuteUnlinkFormula}\n${noteFormula}`
+                          : theory.refuteUnlinkFormula;
+                        runQuickFormula(script, ch, 'tap');
+                        showUndo(
+                          `Refuted theory at ${formatUnitLabel(activeStory.vocabulary.unitShort, ch)}`,
+                        );
+                      } else {
+                        commitDb(
+                          (prev) => softDeleteStatement(prev, theory.statementId, false),
+                          'Refuted theory',
+                        );
+                        if (noteFormula) {
+                          runQuickFormula(noteFormula, ch, 'tap');
+                        }
+                        showUndo('Refuted theory (moved suspected statement to Bin)');
+                      }
+                    }}
                   />
             )}
 
@@ -6270,30 +7137,53 @@ export default function App() {
                 storyColors={storyUsedColors}
                 initialTab={settingsTab}
                 organicActions={organicActions}
+                safetySnapshots={safetySnapshots}
+                onCreateSafetySnapshot={async () => {
+                  await captureSafetySnapshot(dbRef.current, `Manual snapshot (${activeStory.name})`);
+                  showToast('Saved local safety restore point');
+                }}
+                onRestoreSafetySnapshot={async (snapshotId) => {
+                  const restored = await loadSafetySnapshotById(snapshotId);
+                  if (!restored) {
+                    showToast('Could not load that safety snapshot');
+                    return;
+                  }
+                  await captureSafetySnapshot(dbRef.current, 'Auto-saved before snapshot restore');
+                  resetStorageWriteCache();
+                  setDbHistoryState({
+                    present: restored,
+                    history: createEmptyHistory(),
+                  });
+                  showToast('Restored workspace from safety snapshot');
+                }}
+                onDeleteSafetySnapshot={async (snapshotId) => {
+                  await removeSafetySnapshotById(snapshotId);
+                  showToast('Deleted safety restore point');
+                }}
                 onOpenCloudSync={() => setCloudModalOpen(true)}
                 cloudUserEmail={
-                  ghConfig
-                    ? `${ghConfig.owner}/${ghConfig.repo}`
-                    : cloudUser?.email ?? null
+                  ghConfig && driveConnected
+                    ? `${ghConfig.owner}/${ghConfig.repo} · Drive`
+                    : ghConfig
+                      ? `${ghConfig.owner}/${ghConfig.repo}`
+                      : driveConnected
+                        ? cloudUser?.email ?? 'Google Drive'
+                        : null
                 }
                 cloudSyncStatusLabel={
-                  ghConfig
-                    ? ghSyncState === 'syncing' || ghSyncState === 'checking'
-                      ? 'Syncing…'
-                      : ghSyncState === 'needs_choice'
-                      ? 'Action needed'
-                      : ghSyncState === 'error'
-                      ? 'Sync issue'
-                      : 'GitHub Vault'
-                    : !cloudUser
-                    ? 'Connect'
-                    : cloudSyncState === 'syncing' || cloudSyncState === 'checking'
+                  ghSyncState === 'syncing' || ghSyncState === 'checking' || driveSyncing
                     ? 'Syncing…'
-                    : cloudSyncState === 'needs_choice'
-                    ? 'Action needed'
-                    : cloudSyncState === 'error'
-                    ? 'Paused'
-                    : 'Synced'
+                    : ghSyncState === 'needs_choice'
+                      ? 'Action needed'
+                      : ghSyncState === 'error' || driveError
+                        ? 'Sync issue'
+                        : ghConfig && driveConnected
+                          ? 'GitHub + Drive'
+                          : ghConfig
+                            ? 'GitHub Vault'
+                            : driveConnected
+                              ? 'Drive Images'
+                              : 'Connect'
                 }
                 onUpdateStory={updateActiveStory}
                 onApplyStoryPalette={handleApplyStoryPalette}
@@ -6314,7 +7204,11 @@ export default function App() {
                   commitDb(
                     (prev) => ({
                       ...prev,
-                      kinds: prev.kinds.filter((k) => k.id !== kindId),
+                      kinds: reassignToKindId
+                        ? prev.kinds.filter((k) => k.id !== kindId)
+                        : prev.kinds.map((k) =>
+                            k.id === kindId ? { ...k, deletedAt: now } : k,
+                          ),
                       entries: prev.entries.map((e) => {
                         if (e.kindId !== kindId) return e;
                         return reassignToKindId
@@ -6324,7 +7218,11 @@ export default function App() {
                     }),
                     'Deleted kind',
                   );
-                  showUndo('Deleted kind');
+                  showUndo(
+                    reassignToKindId
+                      ? 'Deleted kind & reassigned entries'
+                      : 'Moved kind & entries to Bin',
+                  );
                 }}
                 onReorderKinds={(orderedKindIds) => {
                   const orderMap = new Map(orderedKindIds.map((id, idx) => [id, idx]));
@@ -6404,6 +7302,47 @@ export default function App() {
                   }));
                   showToast('Deleted story preset');
                 }}
+                onExportFullZip={() => {
+                  void handleExportFullZip();
+                }}
+                onExportSingleStoryZip={() => {
+                  void handleExportSingleStoryZip();
+                }}
+                onExportSingleStoryJson={() => {
+                  void handleExportSingleStoryJson();
+                }}
+                onExportObsidianVaultZip={() => {
+                  const slug =
+                    activeStory.name
+                      .toLowerCase()
+                      .replace(/[^a-z0-9]+/g, '-')
+                      .replace(/^-|-$/g, '') || 'story';
+                  const zipBytes = buildObsidianVaultZip(
+                    db,
+                    activeStory.id,
+                    activeStory.viewChapter,
+                  );
+                  downloadBinaryFile(
+                    `${slug}-obsidian-vault-ch${activeStory.viewChapter}.zip`,
+                    zipBytes,
+                    'application/zip',
+                  );
+                  showToast('Exported Obsidian Vault (.zip)');
+                }}
+                onRepairDatabase={() => {
+                  const res = migrateAndNormalizeDatabase(dbRef.current, dbRef.current.settings);
+                  if (res.db) {
+                    setDb(res.db);
+                    showToast(
+                      res.repairs.length > 0
+                        ? `Repaired: ${res.repairs[0]}`
+                        : 'Database verified — no repairs needed',
+                    );
+                  }
+                }}
+                onImportBackupFile={(file) => {
+                  void handleImportBackupFile(file);
+                }}
                 onExportFullJson={async () => {
                   const includeImages = db.settings.mediaIncludeInExport === true;
                   try {
@@ -6447,100 +7386,26 @@ export default function App() {
                       `chronicle-backup-${new Date().toISOString().slice(0, 10)}.json`,
                       JSON.stringify(payload, null, 2),
                     );
+                    setDb((prev) => ({
+                      ...prev,
+                      settings: {
+                        ...prev.settings,
+                        lastBackupAt: Date.now(),
+                        lastBackupFormat: 'json',
+                      },
+                    }));
+                    setBackupNudgeState(resetBackupNudgeAfterSave());
                     showToast(
                       includeImages
                         ? 'Exported full JSON backup (with images)'
-                        : 'Exported lightweight JSON backup',
+                        : 'Exported text-only JSON backup',
                     );
                   } catch {
                     showToast('Could not export JSON backup');
                   }
                 }}
                 onImportFullJson={async (jsonText) => {
-                  try {
-                    const parsed = JSON.parse(jsonText) as ChronicleDatabase;
-                    if (
-                      parsed &&
-                      (parsed.version === 3 || parsed.version === 4) &&
-                      Array.isArray(parsed.stories)
-                    ) {
-                      // Hydrate any inlined raster portraits/maps into IndexedDB blob store so JSON stays tiny
-                      const cleanedMedia = await Promise.all(
-                        (Array.isArray(parsed.media) ? parsed.media : []).map(async (m) => {
-                          if (isSafeImageDataUrl(m.dataUrl)) {
-                            const key = m.blobKey || `portrait_${m.id}`;
-                            try {
-                              const blob = await dataUrlToBlob(m.dataUrl);
-                              await saveMediaBlob(key, blob, {
-                                mimeType: m.mimeType || blob.type || 'image/webp',
-                                width: m.width ?? 0,
-                                height: m.height ?? 0,
-                              });
-                              return { ...m, blobKey: key, byteSize: blob.size, dataUrl: '' };
-                            } catch {
-                              return m;
-                            }
-                          }
-                          if (m.dataUrl && m.dataUrl.startsWith('data:')) {
-                            return { ...m, dataUrl: '' };
-                          }
-                          return m;
-                        }),
-                      );
-                      const cleanedMaps = await Promise.all(
-                        (Array.isArray(parsed.storyMaps) ? parsed.storyMaps : []).map(async (sm) => {
-                          if (sm.imageDataUrl && isSafeImageDataUrl(sm.imageDataUrl)) {
-                            const key = sm.imageBlobKey || `map_${sm.id}`;
-                            try {
-                              const blob = await dataUrlToBlob(sm.imageDataUrl);
-                              await saveMediaBlob(key, blob, {
-                                mimeType: blob.type || 'image/webp',
-                                width: sm.imageWidth ?? 0,
-                                height: sm.imageHeight ?? 0,
-                              });
-                              return {
-                                ...sm,
-                                imageBlobKey: key,
-                                imageByteSize: blob.size,
-                                imageDataUrl: undefined,
-                              };
-                            } catch {
-                              return sm;
-                            }
-                          }
-                          if (sm.imageDataUrl && sm.imageDataUrl.startsWith('data:')) {
-                            return { ...sm, imageDataUrl: undefined };
-                          }
-                          return sm;
-                        }),
-                      );
-                      setDb((prev) => ({
-                        ...prev,
-                        ...parsed,
-                        version: 4,
-                        stories: parsed.stories,
-                        kinds: Array.isArray(parsed.kinds) ? parsed.kinds : [],
-                        relationTypes: Array.isArray(parsed.relationTypes) ? parsed.relationTypes : [],
-                        entries: Array.isArray(parsed.entries) ? parsed.entries : [],
-                        logs: Array.isArray(parsed.logs) ? parsed.logs : [],
-                        notes: Array.isArray(parsed.notes) ? parsed.notes : [],
-                        layouts: Array.isArray(parsed.layouts) ? parsed.layouts : [],
-                        userTemplates: Array.isArray(parsed.userTemplates) ? parsed.userTemplates : prev.userTemplates,
-                        userKindPresets: Array.isArray(parsed.userKindPresets) ? parsed.userKindPresets : prev.userKindPresets,
-                        userRelationPresets: Array.isArray(parsed.userRelationPresets) ? parsed.userRelationPresets : prev.userRelationPresets,
-                        recentFormulas: parsed.recentFormulas && typeof parsed.recentFormulas === 'object' ? parsed.recentFormulas : {},
-                        settings: parsed.settings && typeof parsed.settings === 'object' ? { ...prev.settings, ...parsed.settings } : prev.settings,
-                        media: cleanedMedia,
-                        storyMaps: cleanedMaps,
-                      }));
-                      navigateTo('library');
-                      showToast('Restored Chronicle backup');
-                    } else {
-                      showToast('Invalid backup file format');
-                    }
-                  } catch {
-                    showToast('Could not parse JSON backup');
-                  }
+                  await handleImportJsonText(jsonText);
                 }}
                 onExportObsidianMarkdown={() => {
                   const md = exportStoryMarkdown(db, activeStory.id, activeStory.viewChapter);
@@ -6571,12 +7436,23 @@ export default function App() {
                 }}
                 onRestoreEntry={(entryId) => {
                   commitDb(
-                    (prev) => ({
-                      ...prev,
-                      entries: prev.entries.map((e) =>
-                        e.id === entryId ? { ...e, deletedAt: null } : e,
-                      ),
-                    }),
+                    (prev) => {
+                      const target = prev.entries.find((e) => e.id === entryId);
+                      const restoreKindId = target?.kindId ?? null;
+                      return {
+                        ...prev,
+                        kinds: restoreKindId
+                          ? prev.kinds.map((k) =>
+                              k.id === restoreKindId && k.deletedAt
+                                ? { ...k, deletedAt: null }
+                                : k,
+                            )
+                          : prev.kinds,
+                        entries: prev.entries.map((e) =>
+                          e.id === entryId ? { ...e, deletedAt: null } : e,
+                        ),
+                      };
+                    },
                     'Restored entry',
                   );
                   showUndo('Restored entry');
@@ -6609,6 +7485,9 @@ export default function App() {
                   );
                   showUndo('Emptied Bin');
                 }}
+                onRestoreStory={handleRestoreStory}
+                onPurgeStory={handlePurgeStory}
+                onPurgeAllDeletedStories={handlePurgeAllDeletedStories}
                 onUpdateSettings={(patch) =>
                   setDb((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }))
                 }
@@ -6632,7 +7511,7 @@ export default function App() {
 
           {/* Docked Time-Travel Slider Bar */}
           {showSlider && (
-            <div className={`${route === 'map' ? 'mb-14 md:mb-0' : 'sticky bottom-14 md:bottom-0'} z-20 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm`}>
+            <div className={`${route === 'map' ? 'mb-14 md:mb-0' : 'sticky bottom-14 md:bottom-0'} z-20 border-t border-[var(--border)] bg-[var(--surface)]/95`}>
               <ChapterSliderBar
                 story={activeStory}
                 index={index}
@@ -6650,7 +7529,7 @@ export default function App() {
       <MobileGroupedBottomBar
         items={desktopNavItems}
         activeRoute={route}
-        onSelectRoute={(routeId) => handleNavigateRoute(routeId)}
+        onSelectRoute={handleNavigateRoute}
         hapticsEnabled={effectiveMotion.allowHaptics}
       />
 
@@ -6702,6 +7581,15 @@ export default function App() {
               setSettingsTab('appearance');
               navigateTo('settings');
             }}
+            onOpenPortraitModal={(entryId, ch) =>
+              setCapturePortraitModal({ entryId, chapter: ch })
+            }
+            onAttachBatchPortraits={handleAttachBatchPortraits}
+            capturePresets={activeStory.capturePresets ?? []}
+            onSaveCapturePresets={(presets: CapturePreset[]) =>
+              updateActiveStory({ capturePresets: presets })
+            }
+            organicActions={organicActions}
           />
         </Suspense>
       )}
@@ -6773,6 +7661,9 @@ export default function App() {
             stories={db.stories}
             activeStoryId={activeStory.id}
             userTemplates={db.userTemplates}
+            initialView={storySwitcherInitialView}
+            binRetentionDays={db.settings.binRetentionDays || 30}
+            duplicateCount={duplicateStoryCount}
             onSelectStory={handleSelectStory}
             onCreateFromTemplate={(tpl: StoryTemplate, opts) => {
               const created = createStoryFromTemplate(tpl, opts);
@@ -6809,23 +7700,11 @@ export default function App() {
                 ),
               }))
             }
-            onDeleteStory={(storyId) => {
-              const now = Date.now();
-              setDb((prev) => {
-                const remaining = prev.stories.filter((s) => s.id !== storyId && s.deletedAt === null);
-                return {
-                  ...prev,
-                  activeStoryId:
-                    prev.activeStoryId === storyId && remaining[0]
-                      ? remaining[0].id
-                      : prev.activeStoryId,
-                  stories: prev.stories.map((s) =>
-                    s.id === storyId ? { ...s, deletedAt: now } : s,
-                  ),
-                };
-              });
-              showToast('Deleted story');
-            }}
+            onDeleteStory={handleDeleteStory}
+            onRestoreStory={handleRestoreStory}
+            onPurgeStory={handlePurgeStory}
+            onPurgeAllDeletedStories={handlePurgeAllDeletedStories}
+            onDeduplicateStories={() => void handleDeduplicateStories(true)}
             onExportStoryJson={(storyId) => {
               const st = db.stories.find((s) => s.id === storyId);
               if (!st) return;
@@ -6881,7 +7760,10 @@ export default function App() {
               }));
               showToast('Deleted story preset');
             }}
-            onClose={() => setStorySwitcherOpen(false)}
+            onClose={() => {
+              setStorySwitcherOpen(false);
+              setStorySwitcherInitialView('list');
+            }}
           />
         </Suspense>
       )}
@@ -6909,7 +7791,7 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Free Cross-Device Cloud Sync Modal */}
+      {/* Unified Sync Modal (Stories on GitHub + High-Quality Images on Google Drive) */}
       {cloudModalOpen && (
         <Suspense fallback={null}>
           <CloudSyncModal
@@ -6917,25 +7799,16 @@ export default function App() {
             onClose={() => setCloudModalOpen(false)}
             user={cloudUser}
             authReady={cloudAuthReady}
-            syncState={cloudSyncState}
-            autoSync={cloudAutoSync}
-            onToggleAutoSync={(next) => {
-              setCloudAutoSync(next);
-              if (next) {
-                setCloudQuotaExceeded(false);
-                setCloudError(null);
-              }
+            duplicateStoryCount={duplicateStoryCount}
+            binnedStoryCount={binnedStoryCount}
+            binRetentionDays={db.settings.binRetentionDays || 30}
+            onDeduplicateAndSync={() => void handleDeduplicateStories(true)}
+            onSyncAllConnected={() => void handleSyncAllConnected()}
+            onPullAllConnected={() => void handlePullAllConnected()}
+            onOpenStoryBin={() => {
+              setStorySwitcherInitialView('bin');
+              setStorySwitcherOpen(true);
             }}
-            lastSyncedAt={cloudLastSyncedAt}
-            cloudStoryCount={cloudStoryCount}
-            errorMessage={cloudError}
-            quotaExceeded={cloudQuotaExceeded}
-            conflictInfo={cloudConflictInfo}
-            onSignIn={handleCloudSignIn}
-            onSignOut={handleCloudSignOut}
-            onPushNow={() => void handleCloudPush({ forceAll: cloudSyncState === 'needs_choice' })}
-            onPullNow={() => void handleCloudPull(false)}
-            onMergeBoth={() => void handleCloudMerge()}
             driveSync={{
               connected: driveConnected,
               syncing: driveSyncing,
@@ -6948,6 +7821,7 @@ export default function App() {
               orphans: driveOrphans,
               errorMessage: driveError,
               onConnect: () => void handleConnectGoogleDrive(),
+              onDisconnect: () => void handleCloudSignOut(),
               onSyncNow: () => void runDriveMediaSync({ silent: false }),
               onConfirmDeleteOrphans: () => void handleConfirmDeleteDriveOrphans(),
             }}
@@ -6957,7 +7831,7 @@ export default function App() {
               branch: ghConfig?.branch ?? 'main',
               syncState: ghSyncState,
               autoSync: ghConfig?.autoSync ?? true,
-              syncImages: ghConfig?.syncImages ?? true,
+              syncImages: ghConfig?.syncImages ?? false,
               lastSyncedAt: ghLastSyncedAt,
               storyCount: ghStoryCount,
               mediaCount: ghMediaCount,
@@ -6979,8 +7853,14 @@ export default function App() {
 
       {/* Contextual Capture Modal (triggered from Top Bar +Capture, Entry Sheet, or Edit Statement) */}
       {captureModal.open && (
-        <div className="chronicle-backdrop-enter fixed inset-0 z-[90] flex items-center justify-center bg-black/45 p-3 sm:p-4 backdrop-blur-xs">
-          <div className="chronicle-modal-enter max-h-[90dvh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 shadow-2xl">
+        <ModalSheet
+          open={captureModal.open}
+          onClose={() => setCaptureModal({ open: false })}
+          title={captureModal.editingStatement ? 'Edit Log Statement' : 'Capture'}
+          icon={<Wand2 className="h-4 w-4 text-[var(--accent)] shrink-0" />}
+          maxWidthClass="max-w-3xl"
+        >
+          <div className="overflow-y-auto p-4 sm:p-5">
             <Suspense
               fallback={
                 <div className="py-12 text-center text-xs text-[var(--muted)]">
@@ -7002,6 +7882,7 @@ export default function App() {
                 initialNewKindId={captureModal.newKindId}
                 initialRelationId={captureModal.relationId}
                 initialBatchEntryIds={captureModal.batchEntryIds}
+                initialBatchDrafts={captureModal.batchDrafts ?? null}
                 initialPresetId={captureModal.presetId}
                 capturePresets={activeStory.capturePresets ?? []}
                 onSaveCapturePresets={(presets: CapturePreset[]) =>
@@ -7027,13 +7908,13 @@ export default function App() {
                 onOpenPortraitModal={(entryId, ch) =>
                   setCapturePortraitModal({ entryId, chapter: ch })
                 }
+                onAttachBatchPortraits={handleAttachBatchPortraits}
                 organicActions={organicActions}
-                onClose={() => setCaptureModal({ open: false })}
                 onDone={() => setCaptureModal({ open: false })}
               />
             </Suspense>
           </div>
-        </div>
+        </ModalSheet>
       )}
 
       {/* Capture Portrait Studio Modal (triggered from Capture → Tap → Portrait) */}
@@ -7120,6 +8001,12 @@ export default function App() {
         </Suspense>
       )}
 
+      {/* Desktop Keyboard Shortcuts Cheat Sheet Modal (? key or sidebar trigger) */}
+      <KeyboardShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+      />
+
       {/* Global Undo Snackbar (10s window — unified with Header Back / Undo arrow) */}
       {undoBanner && (
         <div
@@ -7157,6 +8044,7 @@ export default function App() {
           {toastMsg}
         </div>
       )}
+      <OfflineIndicator />
     </div>
     </HoverPreviewProvider>
   );

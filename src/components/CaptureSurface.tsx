@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
   ExternalLink,
   FileText,
   GripVertical,
@@ -70,6 +71,8 @@ import { ClickableFormulaText } from './ClickableFormulaText';
 import { EntryAvatar, KindIcon } from './KindIcon';
 import { KindFieldsEditor } from './KindFieldsEditor';
 import { CapturePresetEditor, CapturePresetRunner } from './CapturePresetPanel';
+import { CaptureTextModePanel } from './CaptureTextModePanel';
+import { CapturePlanPreview } from './CapturePlanPreview';
 import {
   MiniKindEditorModal,
   MiniRelationEditorModal,
@@ -93,6 +96,25 @@ import {
   selectCaptureActiveLinks,
 } from '../utils/captureLayoutHelpers';
 import { mergeLegacyPresets, readLegacyLocalPresets } from '../utils/presetMigration';
+import {
+  cloneBatchEntryRow,
+  extractFormulaSubject,
+  swapFormulaSubject,
+} from '../utils/captureDuplicateHelpers';
+import {
+  clearBatchDraft,
+  clearTapStaged,
+  hasMeaningfulBatchDraft,
+  loadBatchDraft,
+  loadTapStaged,
+  saveBatchDraft,
+  saveTapStaged,
+} from '../utils/captureDraftStore';
+import type { CompressedImageResult } from '../data/mediaStore';
+import {
+  BatchEntryProfilePanel,
+  type PendingBatchPortrait,
+} from './BatchEntryProfilePanel';
 
 interface StagedItem {
   id: string;
@@ -122,6 +144,7 @@ export interface CaptureSurfaceProps {
   initialNewKindId?: string | null;
   initialRelationId?: string | null;
   initialBatchEntryIds?: string[] | null;
+  initialBatchDrafts?: BatchEntryDraft[] | null;
   initialPresetId?: string | null;
   capturePresets?: CapturePreset[];
   onSaveCapturePresets?: (presets: CapturePreset[]) => void;
@@ -161,6 +184,16 @@ export interface CaptureSurfaceProps {
   onPeekEntry?: (entryId: string) => void;
   onOpenEntry?: (entryId: string) => void;
   onOpenPortraitModal?: (entryId: string, chapter: UnitNumber) => void;
+  onAttachBatchPortraits?: (
+    items: Array<{
+      kindId: string;
+      name: string;
+      file: File;
+      caption: string;
+      chapter: UnitNumber;
+      cropped?: CompressedImageResult;
+    }>,
+  ) => void;
   onClose?: () => void;
   onDone?: () => void;
   organicActions?: OrganicActions;
@@ -188,6 +221,11 @@ function makeEmptyBatchDraft(kindId: string): BatchEntryDraft {
     aliases: [],
     fields: {},
     entryFieldRefs: {},
+    renameTo: '',
+    renameKeepAlias: true,
+    quotes: [],
+    notes: [],
+    unlinks: [],
     suspected: false,
   };
 }
@@ -206,6 +244,7 @@ export function CaptureSurface({
   initialNewKindId = null,
   initialRelationId = null,
   initialBatchEntryIds = null,
+  initialBatchDrafts = null,
   initialPresetId = null,
   capturePresets: capturePresetsProp,
   onSaveCapturePresets,
@@ -220,7 +259,9 @@ export function CaptureSurface({
   onAssignRole,
   onEnableFeature,
   onPeekEntry,
+  onOpenEntry,
   onOpenPortraitModal,
+  onAttachBatchPortraits,
   organicActions,
   onClose,
   onDone,
@@ -258,6 +299,8 @@ export function CaptureSurface({
   const [newEntryFieldRefs, setNewEntryFieldRefs] = useState<Record<string, string>>({});
   const [newEntryConns, setNewEntryConns] = useState<InlineInitConn[]>([]);
   const [newEntrySuspected, setNewEntrySuspected] = useState(false);
+  const [newEntryDupToast, setNewEntryDupToast] = useState<string | null>(null);
+  const newEntryNameInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tap mode: active action state
   const [activeAction, setActiveAction] = useState<ActiveAction>(null);
@@ -350,29 +393,77 @@ export function CaptureSurface({
   const [qcNewRelDirected, setQcNewRelDirected] = useState(true);
   const [qcNewRelColor, setQcNewRelColor] = useState('#4F46E5');
 
-  // Tap mode: staging tray
-  const [staged, setStaged] = useState<StagedItem[]>([]);
+  // Tap mode: staging tray + inline subject-swap duplicate (auto-persisted per story)
+  const [staged, setStaged] = useState<StagedItem[]>(() =>
+    editingStatement ? [] : loadTapStaged(story.id),
+  );
   const [showStagedFormulas, setShowStagedFormulas] = useState(false);
+  const [duplicatingStagedId, setDuplicatingStagedId] = useState<string | null>(null);
+  const [dupTargetName, setDupTargetName] = useState('');
+  const batchNameInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  // Batch mode state (Large-Scale Connected Discovery Builder)
-  const [batchDrafts, setBatchDrafts] = useState<BatchEntryDraft[]>(() => [
-    makeEmptyBatchDraft(defaultKindId),
-  ]);
-  const [batchExpandedIds, setBatchExpandedIds] = useState<Set<string>>(new Set());
-  const [batchLinks, setBatchLinks] = useState<BatchLinkDraft[]>([]);
-  const [batchSceneOpen, setBatchSceneOpen] = useState(false);
-  const [batchScene, setBatchScene] = useState<EnhancedBatchSceneContext>({
-    eventKindId: null,
-    eventTitle: '',
-    eventTimeLabel: '',
-    eventPlaceRef: null,
-    sharedLinkRelationId: null,
-    sharedLinkTargetRef: null,
-    sharedLinkRole: '',
+  // Batch mode state (Full-Profile Multi-Entry Creator & Batch Updater, auto-persisted per story)
+  const restoredBatchRef = useRef<ReturnType<typeof loadBatchDraft> | undefined>(undefined);
+  if (restoredBatchRef.current === undefined) {
+    const hasExplicitBatchLaunch =
+      (initialBatchEntryIds && initialBatchEntryIds.length > 0) ||
+      (initialBatchDrafts && initialBatchDrafts.length > 0);
+    restoredBatchRef.current =
+      !editingStatement && !hasExplicitBatchLaunch ? loadBatchDraft(story.id) : null;
+  }
+  const initialBatchDraftRef = useRef<BatchEntryDraft | null>(null);
+  if (!initialBatchDraftRef.current) {
+    initialBatchDraftRef.current = makeEmptyBatchDraft(defaultKindId);
+  }
+  const [batchDraftRestored, setBatchDraftRestored] = useState(() =>
+    Boolean(restoredBatchRef.current),
+  );
+  const [batchDrafts, setBatchDrafts] = useState<BatchEntryDraft[]>(() =>
+    restoredBatchRef.current && restoredBatchRef.current.drafts.length > 0
+      ? restoredBatchRef.current.drafts
+      : [initialBatchDraftRef.current!],
+  );
+  const [batchExpandedIds, setBatchExpandedIds] = useState<Set<string>>(() => {
+    if (restoredBatchRef.current && restoredBatchRef.current.drafts.length > 0) {
+      return new Set([restoredBatchRef.current.drafts[0].tempId]);
+    }
+    return new Set([initialBatchDraftRef.current!.tempId]);
   });
+  const [batchPendingPortraits, setBatchPendingPortraits] = useState<
+    Record<string, PendingBatchPortrait>
+  >({});
+  const [batchLinks, setBatchLinks] = useState<BatchLinkDraft[]>(
+    () => restoredBatchRef.current?.links ?? [],
+  );
+  const [batchSceneOpen, setBatchSceneOpen] = useState(() =>
+    Boolean(
+      restoredBatchRef.current &&
+        (restoredBatchRef.current.eventTitle ||
+          restoredBatchRef.current.locationRef ||
+          restoredBatchRef.current.sharedTargetRef ||
+          restoredBatchRef.current.sharedNote),
+    ),
+  );
+  const [batchScene, setBatchScene] = useState<EnhancedBatchSceneContext>(() => ({
+    eventKindId: null,
+    eventTitle: restoredBatchRef.current?.eventTitle ?? '',
+    eventTimeLabel: '',
+    eventPlaceRef: restoredBatchRef.current?.locationRef || null,
+    sharedLinkRelationId: restoredBatchRef.current?.sharedRelId || null,
+    sharedLinkTargetRef: restoredBatchRef.current?.sharedTargetRef || null,
+    sharedLinkRole: restoredBatchRef.current?.sharedRole ?? '',
+    sharedLinkNote: restoredBatchRef.current?.sharedLinkNote ?? '',
+    sharedLinkMode: restoredBatchRef.current?.sharedLinkMode ?? 'link',
+    sharedNote: restoredBatchRef.current?.sharedNote ?? '',
+  }));
+  const [bulkFieldKindId, setBulkFieldKindId] = useState<string>(defaultKindId);
+  const [bulkFieldId, setBulkFieldId] = useState<string>('');
+  const [bulkFieldValue, setBulkFieldValue] = useState<string>('');
+  const [bulkFieldToast, setBulkFieldToast] = useState<string | null>(null);
   const [quickBulkKindId, setQuickBulkKindId] = useState<string>(defaultKindId);
   const [quickBulkNames, setQuickBulkNames] = useState('');
   const [includeExistingId, setIncludeExistingId] = useState('');
+  const [batchStampPresetId, setBatchStampPresetId] = useState('');
 
   // Text mode state
   const [textValue, setTextValue] = useState(
@@ -419,6 +510,59 @@ export function CaptureSurface({
       onDraftChangeRef.current?.(textValue);
     }
   }, [textValue, draftText, mode, editingStatement, initialFormula]);
+
+  // Auto-persist Tap Staging tray per story
+  useEffect(() => {
+    if (editingStatement) return;
+    saveTapStaged(story.id, staged);
+  }, [story.id, staged, editingStatement]);
+
+  // Auto-persist Batch Capture draft per story
+  useEffect(() => {
+    if (editingStatement) return;
+    saveBatchDraft(story.id, {
+      chapter,
+      drafts: batchDrafts,
+      links: batchLinks,
+      eventTitle: batchScene.eventTitle ?? '',
+      locationRef: batchScene.eventPlaceRef ?? '',
+      sharedRelId: batchScene.sharedLinkRelationId ?? '',
+      sharedTargetRef: batchScene.sharedLinkTargetRef ?? '',
+      sharedRole: batchScene.sharedLinkRole ?? '',
+      sharedLinkNote: batchScene.sharedLinkNote ?? '',
+      sharedLinkMode: batchScene.sharedLinkMode ?? 'link',
+      sharedNote: batchScene.sharedNote ?? '',
+    });
+  }, [story.id, chapter, batchDrafts, batchLinks, batchScene, editingStatement]);
+
+  const handleResetBatchDraft = () => {
+    Object.values(batchPendingPortraits).forEach((p) => {
+      try {
+        if (p.previewUrl.startsWith('blob:')) URL.revokeObjectURL(p.previewUrl);
+      } catch {
+        // ignore
+      }
+    });
+    const freshDraft = makeEmptyBatchDraft(defaultKindId);
+    setBatchDrafts([freshDraft]);
+    setBatchLinks([]);
+    setBatchPendingPortraits({});
+    setBatchExpandedIds(new Set([freshDraft.tempId]));
+    setBatchScene({
+      eventKindId: null,
+      eventTitle: '',
+      eventTimeLabel: '',
+      eventPlaceRef: null,
+      sharedLinkRelationId: null,
+      sharedLinkTargetRef: null,
+      sharedLinkRole: '',
+      sharedLinkNote: '',
+      sharedLinkMode: 'link',
+      sharedNote: '',
+    });
+    setBatchDraftRestored(false);
+    clearBatchDraft(story.id);
+  };
 
   const kindsById = useMemo(() => new Map(kinds.map((k) => [k.id, k])), [kinds]);
   const relsById = useMemo(() => new Map(relationTypes.map((r) => [r.id, r])), [relationTypes]);
@@ -607,7 +751,7 @@ export function CaptureSurface({
   };
 
   // Stage Kind-Adapted New Entry (Entry + Aliases + Kind Fields + Initial Connections)
-  const handleStageNewEntry = () => {
+  const handleStageNewEntry = (keepForDuplicate = false) => {
     const trimmedName = newEntryName.trim();
     const kind = kindsById.get(newEntryKindId) ?? kinds[0];
     if (!trimmedName || !kind) return;
@@ -659,6 +803,16 @@ export function CaptureSurface({
       ]);
     }
 
+    if (keepForDuplicate) {
+      setNewEntryName('');
+      setNewEntryDupToast(`Staged “${trimmedName}” — form kept for next ${kind.name}`);
+      window.setTimeout(() => {
+        newEntryNameInputRef.current?.focus();
+      }, 20);
+      window.setTimeout(() => setNewEntryDupToast(null), 3000);
+      return;
+    }
+
     setNewEntryName('');
     setNewEntryDesc('');
     setNewEntryAliasesText('');
@@ -666,7 +820,54 @@ export function CaptureSurface({
     setNewEntryFieldRefs({});
     setNewEntryConns([]);
     setNewEntrySuspected(false);
+    setNewEntryDupToast(null);
     setShowNewEntryInline(false);
+  };
+
+  const handleDuplicateStagedItem = (item: StagedItem, replacementName: string) => {
+    const clean = replacementName.trim();
+    if (!clean) return;
+    const extracted = extractFormulaSubject(item.formula);
+    const nextFormula = swapFormulaSubject(item.formula, clean);
+    const nextSummary =
+      extracted && item.summary.includes(extracted.name)
+        ? item.summary.replace(extracted.name, clean)
+        : `${clean} · ${item.summary}`;
+    setStaged((prev) => {
+      const idx = prev.findIndex((s) => s.id === item.id);
+      const cloned: StagedItem = {
+        id: createId('stg'),
+        formula: nextFormula,
+        summary: nextSummary,
+        certainty: item.certainty,
+      };
+      if (idx < 0) return [...prev, cloned];
+      const next = [...prev];
+      next.splice(idx + 1, 0, cloned);
+      return next;
+    });
+    setDuplicatingStagedId(null);
+    setDupTargetName('');
+  };
+
+  const handleDuplicateBatchRow = (sourceTempId: string) => {
+    const newTempId = createId('bd');
+    const result = cloneBatchEntryRow({
+      drafts: batchDrafts,
+      links: batchLinks,
+      sourceTempId,
+      newTempId,
+      makeLinkId: () => createId('blk'),
+    });
+    if (!result.clonedDraft) return;
+    setBatchDrafts(result.drafts);
+    setBatchLinks(result.links);
+    if (batchExpandedIds.has(sourceTempId)) {
+      setBatchExpandedIds((prev) => new Set(prev).add(newTempId));
+    }
+    window.setTimeout(() => {
+      batchNameInputRefs.current[newTempId]?.focus();
+    }, 30);
   };
 
   // Stage Multi-Field Edit on Selected Subject (only changed fields)
@@ -1019,13 +1220,14 @@ export function CaptureSurface({
     }
   };
 
-  // Apply external launch intents (from Library "+ Create", Studio "Create / Use in Capture", Bulk "Send to Batch")
+  // Apply external launch intents (from Library "+ Create", Studio "Create / Use in Capture", Bulk "Send to Batch", CSV "Open in Batch")
   const appliedLaunchRef = useRef<string>('');
   useEffect(() => {
     const launchSig = [
       initialNewKindId ?? '',
       initialRelationId ?? '',
       (initialBatchEntryIds ?? []).join(','),
+      (initialBatchDrafts ?? []).map((d) => d.tempId).join(','),
       initialPresetId ?? '',
     ].join('|');
     if (!launchSig.replace(/\|/g, '') || appliedLaunchRef.current === launchSig) return;
@@ -1038,6 +1240,13 @@ export function CaptureSurface({
         handleRunPreset(preset);
         return;
       }
+    }
+    if (initialBatchDrafts && initialBatchDrafts.length > 0) {
+      setMode('batch');
+      setBatchDrafts(initialBatchDrafts);
+      setBatchExpandedIds(new Set([initialBatchDrafts[0].tempId]));
+      setBatchDraftRestored(false);
+      return;
     }
     if (initialBatchEntryIds && initialBatchEntryIds.length > 0) {
       setMode('batch');
@@ -1060,6 +1269,8 @@ export function CaptureSurface({
       }
       if (drafts.length > 0) {
         setBatchDrafts(drafts);
+        setBatchExpandedIds(new Set([drafts[0].tempId]));
+        setBatchDraftRestored(false);
       }
       return;
     }
@@ -1077,7 +1288,7 @@ export function CaptureSurface({
       setShowQuickConnect(true);
       setShowNewEntryInline(false);
     }
-  }, [initialBatchEntryIds, initialNewKindId, initialPresetId, initialRelationId]);
+  }, [initialBatchEntryIds, initialBatchDrafts, initialNewKindId, initialPresetId, initialRelationId]);
 
   const handleRunPreset = (preset: CapturePreset) => {
     setShowQuickConnect(false);
@@ -1266,6 +1477,11 @@ export function CaptureSurface({
       aliases: [],
       fields: {},
       entryFieldRefs: {},
+      renameTo: '',
+      renameKeepAlias: true,
+      quotes: [],
+      notes: [],
+      unlinks: [],
       suspected: false,
     };
     setBatchDrafts((prev) => {
@@ -1273,7 +1489,91 @@ export function CaptureSurface({
         prev.length === 1 && !prev[0].name.trim() && !prev[0].isExisting ? [] : prev;
       return [row, ...cleaned];
     });
+    setBatchExpandedIds((prev) => new Set(prev).add(row.tempId));
     setIncludeExistingId('');
+  };
+
+  const handleStampPresetIntoBatch = (presetId: string) => {
+    if (!presetId) return;
+    const preset = capturePresets.find((p) => p.id === presetId && p.mode === 'new_entry');
+    if (!preset) {
+      setBatchStampPresetId('');
+      return;
+    }
+    const targetKindId =
+      preset.kindId && kindsById.has(preset.kindId) ? preset.kindId : defaultKindId;
+    const tempId = createId('bd');
+    const stampedRow: BatchEntryDraft = {
+      tempId,
+      isExisting: false,
+      kindId: targetKindId,
+      name: '',
+      description: preset.defaultDescription ?? '',
+      aliases: (preset.defaultAliases ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      fields: { ...(preset.defaultFields ?? {}) },
+      entryFieldRefs: {},
+      renameTo: '',
+      renameKeepAlias: true,
+      quotes: [],
+      notes: [],
+      unlinks: [],
+      suspected: Boolean(preset.suspected),
+    };
+    const presetLinks: BatchLinkDraft[] = (preset.defaultConnections ?? [])
+      .filter((c) => c.relationTypeId && c.targetEntryId)
+      .map((c) => ({
+        id: createId('blk'),
+        fromRef: `tmp:${tempId}`,
+        relationTypeId: c.relationTypeId,
+        toRef: `ent:${c.targetEntryId}`,
+        role: c.role,
+        suspected: Boolean(preset.suspected),
+        mode: 'link',
+      }));
+
+    setBatchDrafts((prev) => {
+      const cleaned =
+        prev.length === 1 && !prev[0].name.trim() && !prev[0].isExisting ? [] : prev;
+      return [stampedRow, ...cleaned];
+    });
+    if (presetLinks.length > 0) {
+      setBatchLinks((prev) => [...prev, ...presetLinks]);
+    }
+    setBatchExpandedIds((prev) => new Set(prev).add(tempId));
+    setBatchStampPresetId('');
+    window.setTimeout(() => {
+      batchNameInputRefs.current[tempId]?.focus();
+    }, 30);
+  };
+
+  const handleBulkApplyFieldToRows = () => {
+    const val = bulkFieldValue.trim();
+    if (!bulkFieldKindId || !bulkFieldId || !val) return;
+    let updatedCount = 0;
+    setBatchDrafts((prev) =>
+      prev.map((d) => {
+        if (d.kindId !== bulkFieldKindId) return d;
+        updatedCount += 1;
+        return {
+          ...d,
+          fields: {
+            ...d.fields,
+            [bulkFieldId]: val,
+          },
+        };
+      }),
+    );
+    const kindObj = kindsById.get(bulkFieldKindId);
+    const fieldObj = kindObj?.fields.find((f) => f.id === bulkFieldId);
+    setBulkFieldToast(
+      updatedCount > 0
+        ? `Set ${fieldObj?.label ?? bulkFieldId} = "${val}" on ${updatedCount} ${updatedCount === 1 ? 'row' : 'rows'}`
+        : `No ${kindObj?.name ?? 'matching'} rows in batch yet`,
+    );
+    window.setTimeout(() => setBulkFieldToast(null), 3000);
   };
 
   const updateBatchDraft = (
@@ -1292,9 +1592,9 @@ export function CaptureSurface({
     });
   };
 
-  const addBatchLinkRow = () => {
+  const addBatchLinkRow = (initial?: Partial<BatchLinkDraft>) => {
     const namedDrafts = batchDrafts.filter((d) => d.name.trim());
-    const firstFrom = namedDrafts[0] ? `tmp:${namedDrafts[0].tempId}` : '';
+    const firstFrom = initial?.fromRef ?? (namedDrafts[0] ? `tmp:${namedDrafts[0].tempId}` : '');
     const firstKindId = namedDrafts[0]?.kindId ?? defaultKindId;
     const validRel =
       relationTypes.find(
@@ -1302,16 +1602,23 @@ export function CaptureSurface({
           !r.archived &&
           (r.allowedSourceKindIds.length === 0 || r.allowedSourceKindIds.includes(firstKindId)),
       ) ?? relationTypes.find((r) => !r.archived);
-    const secondTo = namedDrafts[1] ? `tmp:${namedDrafts[1].tempId}` : '';
+    const secondTo =
+      initial?.toRef !== undefined
+        ? initial.toRef
+        : namedDrafts[1]
+          ? `tmp:${namedDrafts[1].tempId}`
+          : '';
     setBatchLinks((prev) => [
       ...prev,
       {
         id: createId('blk'),
         fromRef: firstFrom,
-        relationTypeId: validRel?.id ?? '',
+        relationTypeId: initial?.relationTypeId ?? validRel?.id ?? '',
         toRef: secondTo,
-        role: '',
-        suspected: false,
+        role: initial?.role ?? '',
+        note: initial?.note ?? '',
+        suspected: initial?.suspected ?? false,
+        mode: initial?.mode ?? 'link',
       },
     ]);
   };
@@ -1624,15 +1931,45 @@ export function CaptureSurface({
   const handleApply = () => {
     if (mode === 'batch' && batchBuildResult.missingEventTitle) return;
     if (!plan || plan.validCount === 0) return;
+
+    const portraitsToAttach =
+      mode === 'batch'
+        ? batchDrafts
+            .filter((d) => !d.isExisting && d.name.trim() && batchPendingPortraits[d.tempId])
+            .map((d) => ({
+              kindId: d.kindId,
+              name: d.name.trim(),
+              file: batchPendingPortraits[d.tempId].file,
+              caption: batchPendingPortraits[d.tempId].caption.trim(),
+              chapter,
+              cropped: batchPendingPortraits[d.tempId].cropped,
+            }))
+        : [];
+
     onApplyPlan(plan, mode === 'text' ? 'text' : 'tap', {
       replaceStatementId: editingStatement?.statementId,
       autoAcknowledgeRelations: true,
     });
+
+    if (portraitsToAttach.length > 0 && onAttachBatchPortraits) {
+      onAttachBatchPortraits(portraitsToAttach);
+    }
+
+    Object.values(batchPendingPortraits).forEach((p) => {
+      try {
+        if (p.previewUrl.startsWith('blob:')) URL.revokeObjectURL(p.previewUrl);
+      } catch {
+        // Ignore revoke errors
+      }
+    });
+
+    const freshDraft = makeEmptyBatchDraft(defaultKindId);
     setStaged([]);
     setTextValue('');
-    setBatchDrafts([makeEmptyBatchDraft(defaultKindId)]);
+    setBatchDrafts([freshDraft]);
     setBatchLinks([]);
-    setBatchExpandedIds(new Set());
+    setBatchPendingPortraits({});
+    setBatchExpandedIds(new Set([freshDraft.tempId]));
     setBatchScene({
       eventKindId: null,
       eventTitle: '',
@@ -1641,7 +1978,13 @@ export function CaptureSurface({
       sharedLinkRelationId: null,
       sharedLinkTargetRef: null,
       sharedLinkRole: '',
+      sharedLinkNote: '',
+      sharedLinkMode: 'link',
+      sharedNote: '',
     });
+    setBatchDraftRestored(false);
+    clearBatchDraft(story.id);
+    clearTapStaged(story.id);
     onDraftChange?.('');
     onDone?.();
   };
@@ -2255,6 +2598,7 @@ export function CaptureSurface({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div className="flex flex-col">
                     <input
+                      ref={newEntryNameInputRef}
                       type="text"
                       value={newEntryName}
                       onChange={(e) => setNewEntryName(e.target.value)}
@@ -2473,24 +2817,39 @@ export function CaptureSurface({
                   ) : (
                     <span />
                   )}
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => setShowNewEntryInline(false)}
-                      className="rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)]"
+                      className="rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
-                      onClick={handleStageNewEntry}
+                      onClick={() => handleStageNewEntry(true)}
                       disabled={!newEntryName.trim()}
-                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                      title="Stage this entry and keep all fields and connections to quickly create another"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Stage & Duplicate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStageNewEntry(false)}
+                      disabled={!newEntryName.trim()}
+                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40 whitespace-nowrap cursor-pointer"
                     >
                       Stage {newEntryKind.name}
                     </button>
                   </div>
                 </div>
+                {newEntryDupToast && (
+                  <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    {newEntryDupToast}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2865,6 +3224,77 @@ export function CaptureSurface({
           {/* Dynamic Action Row & Active Links for Selected Subject */}
           {subjectEntry && subjectKind && (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col gap-3">
+              {/* Compact Subject Header with 1-Tap Portrait & Sheet Shortcuts */}
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenPortraitModal
+                        ? onOpenPortraitModal(subjectEntry.id, chapter)
+                        : onOpenEntry?.(subjectEntry.id)
+                    }
+                    title={
+                      onOpenPortraitModal
+                        ? `Capture or update portrait for ${subjectDisplayName}`
+                        : `Open ${subjectDisplayName}`
+                    }
+                    className="relative group shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] cursor-pointer"
+                  >
+                    <EntryAvatar
+                      kind={subjectKind}
+                      name={subjectDisplayName}
+                      mediaItem={
+                        subjectSnapshot?.pictureId
+                          ? media.find((m) => m.id === subjectSnapshot.pictureId) ?? null
+                          : null
+                      }
+                      size="sm"
+                    />
+                    {onOpenPortraitModal && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-[var(--surface)] bg-[var(--accent)] text-white shadow-xs"
+                      >
+                        <Camera className="h-2.5 w-2.5" />
+                      </span>
+                    )}
+                  </button>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-display text-sm font-semibold text-[var(--text)] truncate">
+                        {subjectDisplayName}
+                      </span>
+                      <span className="text-[11px] text-[var(--muted)] shrink-0">
+                        · {subjectKind.name}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onOpenPortraitModal && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenPortraitModal(subjectEntry.id, chapter)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Camera className="h-3 w-3" />
+                      Portrait
+                    </button>
+                  )}
+                  {onOpenEntry && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenEntry(subjectEntry.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--muted)] hover:text-[var(--text)] transition-colors whitespace-nowrap cursor-pointer"
+                      title={`Open ${subjectDisplayName} sheet`}
+                    >
+                      Sheet
+                    </button>
+                  )}
+                </div>
+              </div>
+
               {/* Studio-Style Collapsible & Searchable Active Links Accordion */}
               {subjectActiveLinks.length > 0 && (
                 <section
@@ -4101,81 +4531,173 @@ export function CaptureSurface({
           {/* Staging Tray */}
           {staged.length > 0 && (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[var(--text)]">
-                  Staging Tray ({staged.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowStagedFormulas((v) => !v)}
-                  className="text-xs font-medium text-[var(--accent)] hover:underline"
-                >
-                  {showStagedFormulas ? 'Plain text' : 'Show formulas'}
-                </button>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-semibold text-[var(--text)]">
+                    Staging Tray ({staged.length})
+                  </span>
+                  <span className="text-[11px] text-[var(--muted)]">· Auto-saved</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowStagedFormulas((v) => !v)}
+                    className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {showStagedFormulas ? 'Plain text' : 'Show formulas'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStaged([]);
+                      clearTapStaged(story.id);
+                    }}
+                    className="text-xs font-medium text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
               </div>
               <div className="flex flex-col divide-y divide-[var(--border)]">
-                {staged.map((item, idx) => (
-                  <div key={item.id} className="flex items-center justify-between gap-2 py-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-[var(--text)]">
-                          {onPeekEntry ? (
-                            <ClickableFormulaText
-                              text={item.summary}
-                              entries={entries}
-                              kinds={kinds}
-                              onClickEntry={onPeekEntry}
-                              matchPlainNames
-                            />
-                          ) : (
-                            item.summary
-                          )}
-                        </div>
-                        {showStagedFormulas && (
-                          <div className="truncate font-mono text-[11px] text-[var(--muted)]">
-                            {onPeekEntry ? (
-                              <ClickableFormulaText
-                                text={item.formula}
-                                entries={entries}
-                                kinds={kinds}
-                                onClickEntry={onPeekEntry}
-                              />
-                            ) : (
-                              item.formula
+                {staged.map((item, idx) => {
+                  const isDuplicating = duplicatingStagedId === item.id;
+                  const subjectInfo = extractFormulaSubject(item.formula);
+                  return (
+                    <div key={item.id} className="py-2 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-medium text-[var(--text)]">
+                              {onPeekEntry ? (
+                                <ClickableFormulaText
+                                  text={item.summary}
+                                  entries={entries}
+                                  kinds={kinds}
+                                  onClickEntry={onPeekEntry}
+                                  matchPlainNames
+                                />
+                              ) : (
+                                item.summary
+                              )}
+                            </div>
+                            {showStagedFormulas && (
+                              <div className="truncate font-mono text-[11px] text-[var(--muted)]">
+                                {onPeekEntry ? (
+                                  <ClickableFormulaText
+                                    text={item.formula}
+                                    entries={entries}
+                                    kinds={kinds}
+                                    onClickEntry={onPeekEntry}
+                                  />
+                                ) : (
+                                  item.formula
+                                )}
+                              </div>
                             )}
                           </div>
-                        )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isDuplicating) {
+                                setDuplicatingStagedId(null);
+                                setDupTargetName('');
+                              } else {
+                                setDuplicatingStagedId(item.id);
+                                setDupTargetName('');
+                              }
+                            }}
+                            className={`rounded p-1 cursor-pointer ${
+                              isDuplicating
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'text-[var(--muted)] hover:text-[var(--accent)]'
+                            }`}
+                            title="Duplicate for another entry"
+                            aria-label={`Duplicate staged item ${idx + 1}`}
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setStaged((prev) => {
+                                  const copy = prev.slice();
+                                  [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                                  return copy;
+                                })
+                              }
+                              className="rounded p-1 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                              title="Move up"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStaged((prev) => prev.filter((s) => s.id !== item.id))
+                            }
+                            className="rounded p-1 text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer"
+                            title="Remove"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {idx > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setStaged((prev) => {
-                              const copy = prev.slice();
-                              [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
-                              return copy;
-                            })
-                          }
-                          className="rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
-                          title="Move up"
-                        >
-                          <ArrowUp className="h-3 w-3" />
-                        </button>
+
+                      {isDuplicating && (
+                        <div className="ml-5 flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--surface-2)] px-2.5 py-1.5 text-xs">
+                          <span className="text-[11px] text-[var(--muted)] whitespace-nowrap">
+                            Duplicate for:
+                          </span>
+                          <input
+                            type="text"
+                            autoFocus
+                            value={dupTargetName}
+                            onChange={(e) => setDupTargetName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && dupTargetName.trim()) {
+                                e.preventDefault();
+                                handleDuplicateStagedItem(item, dupTargetName);
+                              }
+                              if (e.key === 'Escape') {
+                                setDuplicatingStagedId(null);
+                                setDupTargetName('');
+                              }
+                            }}
+                            list={`dup-staged-entries-${item.id}`}
+                            placeholder={
+                              subjectInfo
+                                ? `Replace “${subjectInfo.name}” with…`
+                                : 'New entry name…'
+                            }
+                            aria-label="Entry name for duplicated staged item"
+                            className="flex-1 min-w-[140px] rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                          <datalist id={`dup-staged-entries-${item.id}`}>
+                            {entries
+                              .filter((e) => e.deletedAt === null)
+                              .slice(0, 80)
+                              .map((e) => (
+                                <option key={e.id} value={e.name} />
+                              ))}
+                          </datalist>
+                          <button
+                            type="button"
+                            disabled={!dupTargetName.trim()}
+                            onClick={() => handleDuplicateStagedItem(item, dupTargetName)}
+                            className="rounded bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                          >
+                            Add copy
+                          </button>
+                        </div>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => setStaged((prev) => prev.filter((s) => s.id !== item.id))}
-                        className="rounded p-1 text-[var(--muted)] hover:text-[var(--danger)]"
-                        title="Remove"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -4203,17 +4725,18 @@ export function CaptureSurface({
                   <ChevronRight className="h-4 w-4 shrink-0 text-[var(--muted)]" />
                 )}
                 <span className="text-xs font-semibold text-[var(--text)]">
-                  Shared Scene & Context
+                  Shared Scene &amp; Bulk Updates
                 </span>
                 <span className="text-[11px] text-[var(--muted)] truncate">
-                  Link everyone in this batch to an event, place, or group at once
+                  Set a field, relation, note, or scene event across multiple entries at once
                 </span>
               </div>
               {batchSceneOpen &&
                 (batchScene.eventTitle ||
                   batchScene.eventPlaceRef ||
                   batchScene.eventTimeLabel ||
-                  batchScene.sharedLinkRelationId) && (
+                  batchScene.sharedLinkRelationId ||
+                  batchScene.sharedNote?.trim()) && (
                   <span
                     className={`text-[11px] font-medium shrink-0 ${
                       batchBuildResult.missingEventTitle ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--accent)]'
@@ -4351,91 +4874,266 @@ export function CaptureSurface({
                   );
                 })()}
 
-                {/* Shared Context Relation applied to all compatible batch entries */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <SearchableOptionSelect
-                    value={batchScene.sharedLinkRelationId ?? ''}
-                    onChange={(nextRelId) =>
-                      setBatchScene((s) => ({
-                        ...s,
-                        sharedLinkRelationId: nextRelId || null,
-                        sharedLinkTargetRef: null,
-                      }))
-                    }
-                    placeholder="Apply shared link to compatible entries..."
-                    searchPlaceholder="Search relations..."
-                    ariaLabel="Shared relation for batch"
-                    allowClear
-                    options={relationTypes
-                      .filter((r) => !r.archived)
-                      .map((r) => ({
-                        value: r.id,
-                        label: `All ${r.phrases[0] || r.name}…`,
-                        sublabel: r.name,
-                        color: r.color,
-                      }))}
-                  />
+                {/* Shared Context Relation applied to all compatible batch entries (Link or End) */}
+                <div className="flex flex-col gap-1.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr_1fr_0.9fr] gap-2 items-center">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchScene((s) => ({
+                          ...s,
+                          sharedLinkMode: s.sharedLinkMode === 'unlink' ? 'link' : 'unlink',
+                        }))
+                      }
+                      title="Toggle between linking or ending a shared relation across matching entries"
+                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                        batchScene.sharedLinkMode === 'unlink'
+                          ? 'border-rose-500/50 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                          : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
+                      }`}
+                    >
+                      {batchScene.sharedLinkMode === 'unlink' ? 'All End' : 'All Link'}
+                    </button>
 
-                  {batchScene.sharedLinkRelationId && (
-                    <>
-                      {(() => {
-                        const rel = relsById.get(batchScene.sharedLinkRelationId!);
-                        const allow = rel?.allowedTargetKindIds ?? [];
-                        const batchOpts = batchDrafts
-                          .filter(
-                            (d) =>
-                              d.name.trim() && (allow.length === 0 || allow.includes(d.kindId)),
-                          )
-                          .map((d) => {
-                            const dk = kindsById.get(d.kindId);
-                            return {
-                              value: `tmp:${d.tempId}`,
-                              label: d.name.trim(),
-                              sublabel: d.isExisting ? 'Batch' : `New · ${dk?.name ?? ''}`,
-                              group: 'In this batch',
-                              color: dk?.color,
-                              sigil: dk?.sigil,
-                            };
-                          });
-                        const existOpts = visibleSnapshots
-                          .filter((s) => allow.length === 0 || allow.includes(s.entry.kindId))
-                          .map((s) => ({
-                            value: `ent:${s.entry.id}`,
-                            label: s.entry.name,
-                            sublabel: s.kind.name,
-                            group: 'Existing entries',
-                            color: s.kind.color,
-                            sigil: s.kind.sigil,
-                            keywords: s.aliases.map((a) => a.name),
-                          }));
-                        return (
-                          <SearchableOptionSelect
-                            value={batchScene.sharedLinkTargetRef ?? ''}
-                            onChange={(nextVal) =>
-                              setBatchScene((s) => ({
-                                ...s,
-                                sharedLinkTargetRef: nextVal || null,
-                              }))
+                    <SearchableOptionSelect
+                      value={batchScene.sharedLinkRelationId ?? ''}
+                      onChange={(nextRelId) =>
+                        setBatchScene((s) => ({
+                          ...s,
+                          sharedLinkRelationId: nextRelId || null,
+                          sharedLinkTargetRef: null,
+                        }))
+                      }
+                      placeholder="Apply shared relation to compatible entries..."
+                      searchPlaceholder="Search relations..."
+                      ariaLabel="Shared relation for batch"
+                      allowClear
+                      options={relationTypes
+                        .filter((r) => !r.archived)
+                        .map((r) => ({
+                          value: r.id,
+                          label: `${batchScene.sharedLinkMode === 'unlink' ? 'End' : 'All'} ${r.phrases[0] || r.name}…`,
+                          sublabel: r.name,
+                          color: r.color,
+                        }))}
+                    />
+
+                    {batchScene.sharedLinkRelationId && (
+                      <>
+                        {(() => {
+                          const rel = relsById.get(batchScene.sharedLinkRelationId!);
+                          const allow = rel?.allowedTargetKindIds ?? [];
+                          const batchOpts = batchDrafts
+                            .filter(
+                              (d) =>
+                                d.name.trim() && (allow.length === 0 || allow.includes(d.kindId)),
+                            )
+                            .map((d) => {
+                              const dk = kindsById.get(d.kindId);
+                              return {
+                                value: `tmp:${d.tempId}`,
+                                label: d.name.trim(),
+                                sublabel: d.isExisting ? 'Batch' : `New · ${dk?.name ?? ''}`,
+                                group: 'In this batch',
+                                color: dk?.color,
+                                sigil: dk?.sigil,
+                              };
+                            });
+                          const existOpts = visibleSnapshots
+                            .filter((s) => allow.length === 0 || allow.includes(s.entry.kindId))
+                            .map((s) => ({
+                              value: `ent:${s.entry.id}`,
+                              label: s.entry.name,
+                              sublabel: s.kind.name,
+                              group: 'Existing entries',
+                              color: s.kind.color,
+                              sigil: s.kind.sigil,
+                              keywords: s.aliases.map((a) => a.name),
+                            }));
+                          return (
+                            <SearchableOptionSelect
+                              value={batchScene.sharedLinkTargetRef ?? ''}
+                              onChange={(nextVal) =>
+                                setBatchScene((s) => ({
+                                  ...s,
+                                  sharedLinkTargetRef: nextVal || null,
+                                }))
+                              }
+                              placeholder="— Target —"
+                              searchPlaceholder="Search target..."
+                              ariaLabel="Shared relation target"
+                              options={[...batchOpts, ...existOpts]}
+                            />
+                          );
+                        })()}
+
+                        {batchScene.sharedLinkMode !== 'unlink' ? (
+                          <input
+                            type="text"
+                            value={batchScene.sharedLinkRole ?? ''}
+                            onChange={(e) =>
+                              setBatchScene((s) => ({ ...s, sharedLinkRole: e.target.value }))
                             }
-                            placeholder="— Target —"
-                            searchPlaceholder="Search target..."
-                            ariaLabel="Shared relation target"
-                            options={[...batchOpts, ...existOpts]}
+                            placeholder={`${relsById.get(batchScene.sharedLinkRelationId)?.roleLabel || 'Role / Level'} (opt)`}
+                            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
                           />
-                        );
-                      })()}
+                        ) : (
+                          <span className="text-[11px] text-[var(--muted)] px-1">
+                            Ends link on matching rows
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
 
-                      <input
-                        type="text"
-                        value={batchScene.sharedLinkRole ?? ''}
-                        onChange={(e) =>
-                          setBatchScene((s) => ({ ...s, sharedLinkRole: e.target.value }))
-                        }
-                        placeholder={`${relsById.get(batchScene.sharedLinkRelationId)?.roleLabel || 'Role / Level'} (opt)`}
-                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
-                      />
-                    </>
+                  {batchScene.sharedLinkRelationId && batchScene.sharedLinkMode !== 'unlink' && (
+                    <input
+                      type="text"
+                      value={batchScene.sharedLinkNote ?? ''}
+                      onChange={(e) =>
+                        setBatchScene((s) => ({ ...s, sharedLinkNote: e.target.value }))
+                      }
+                      placeholder="Shared link context note (optional)..."
+                      aria-label="Shared relation context note"
+                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                    />
                   )}
+                </div>
+
+                {/* Bulk Set a Field across all matching rows in this batch */}
+                {(() => {
+                  const selectedBulkKind = kindsById.get(bulkFieldKindId) ?? kinds.find((k) => !k.isTimeline);
+                  const editableFields = (selectedBulkKind?.fields ?? []).filter((f) => !f.archived);
+                  const activeBulkField =
+                    editableFields.find((f) => f.id === bulkFieldId) ?? editableFields[0] ?? null;
+                  const matchingRowCount = batchDrafts.filter(
+                    (d) => d.kindId === selectedBulkKind?.id,
+                  ).length;
+
+                  return (
+                    <div className="flex flex-col gap-1.5 border-t border-[var(--border)] pt-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-[var(--muted)]">
+                          Bulk set a field across matching rows
+                        </span>
+                        {bulkFieldToast && (
+                          <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                            {bulkFieldToast}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-[0.8fr_1fr_1.2fr_auto] gap-2 items-center">
+                        <SearchableOptionSelect
+                          value={selectedBulkKind?.id ?? ''}
+                          onChange={(nextKid) => {
+                            if (!nextKid) return;
+                            setBulkFieldKindId(nextKid);
+                            const nk = kindsById.get(nextKid);
+                            const firstF = nk?.fields.find((f) => !f.archived);
+                            setBulkFieldId(firstF?.id ?? '');
+                            setBulkFieldValue('');
+                          }}
+                          placeholder="Kind…"
+                          searchPlaceholder="Search kinds…"
+                          ariaLabel="Bulk field target kind"
+                          allowClear={false}
+                          options={kinds
+                            .filter((k) => !k.isTimeline)
+                            .map((k) => ({
+                              value: k.id,
+                              label: k.name,
+                              sigil: k.sigil,
+                              color: k.color,
+                            }))}
+                        />
+
+                        <SearchableOptionSelect
+                          value={activeBulkField?.id ?? ''}
+                          onChange={(nextFid) => {
+                            setBulkFieldId(nextFid);
+                            setBulkFieldValue('');
+                          }}
+                          placeholder="Choose field…"
+                          searchPlaceholder="Search fields…"
+                          ariaLabel="Bulk field to set"
+                          allowClear={false}
+                          options={editableFields.map((f) => ({
+                            value: f.id,
+                            label: f.label,
+                            sublabel: f.type,
+                          }))}
+                        />
+
+                        {activeBulkField?.type === 'choice' && activeBulkField.choices.length > 0 ? (
+                          <SearchableOptionSelect
+                            value={bulkFieldValue}
+                            onChange={(v) => setBulkFieldValue(v)}
+                            placeholder={`Select ${activeBulkField.label.toLowerCase()}…`}
+                            searchPlaceholder={`Search ${activeBulkField.label.toLowerCase()}…`}
+                            ariaLabel="Bulk field value"
+                            options={activeBulkField.choices.map((c) => ({
+                              value: c.value,
+                              label: c.label ? `${c.value} (${c.label})` : c.value,
+                            }))}
+                          />
+                        ) : (
+                          <input
+                            type={activeBulkField?.type === 'number' ? 'number' : 'text'}
+                            value={bulkFieldValue}
+                            onChange={(e) => setBulkFieldValue(e.target.value)}
+                            placeholder={
+                              activeBulkField
+                                ? `Value for ${activeBulkField.label.toLowerCase()}…`
+                                : 'Field value…'
+                            }
+                            aria-label="Bulk field value"
+                            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={!activeBulkField || !bulkFieldValue.trim() || matchingRowCount === 0}
+                          onClick={() => {
+                            if (activeBulkField && activeBulkField.id !== bulkFieldId) {
+                              setBulkFieldId(activeBulkField.id);
+                              const val = bulkFieldValue.trim();
+                              setBatchDrafts((prev) =>
+                                prev.map((d) =>
+                                  d.kindId === selectedBulkKind?.id
+                                    ? { ...d, fields: { ...d.fields, [activeBulkField.id]: val } }
+                                    : d,
+                                ),
+                              );
+                              setBulkFieldToast(
+                                `Set ${activeBulkField.label} = "${val}" on ${matchingRowCount} ${matchingRowCount === 1 ? 'row' : 'rows'}`,
+                              );
+                              window.setTimeout(() => setBulkFieldToast(null), 3000);
+                              return;
+                            }
+                            handleBulkApplyFieldToRows();
+                          }}
+                          className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                        >
+                          Apply to {matchingRowCount} {matchingRowCount === 1 ? 'row' : 'rows'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Shared Note applied to every named entry in batch */}
+                <div className="border-t border-[var(--border)] pt-2.5">
+                  <input
+                    type="text"
+                    value={batchScene.sharedNote ?? ''}
+                    onChange={(e) =>
+                      setBatchScene((s) => ({ ...s, sharedNote: e.target.value }))
+                    }
+                    placeholder="Shared note for all entries in this batch (optional)..."
+                    aria-label="Shared note for all entries in batch"
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                  />
                 </div>
               </div>
             )}
@@ -4443,11 +5141,71 @@ export function CaptureSurface({
 
           {/* Entries in this Discovery */}
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col gap-3">
+            {hasMeaningfulBatchDraft({
+              drafts: batchDrafts,
+              links: batchLinks,
+              eventTitle: batchScene.eventTitle,
+              locationRef: batchScene.eventPlaceRef ?? '',
+              sharedTargetRef: batchScene.sharedLinkTargetRef ?? '',
+              sharedNote: batchScene.sharedNote,
+            }) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/70 px-2.5 py-1.5 text-[11px]">
+                <span className="text-[var(--muted)]">
+                  {batchDraftRestored
+                    ? 'Previous Batch draft restored automatically.'
+                    : 'Batch draft auto-saved locally.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetBatchDraft}
+                  className="font-medium text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer"
+                >
+                  Discard draft
+                </button>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[var(--text)]">
-                Entries in Discovery ({batchDrafts.filter((d) => d.name.trim()).length})
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[var(--text)]">
+                  Profiles in Batch ({batchDrafts.filter((d) => d.name.trim()).length})
+                </span>
+                {batchDrafts.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allOpen = batchDrafts.every((d) => batchExpandedIds.has(d.tempId));
+                      setBatchExpandedIds(
+                        allOpen ? new Set() : new Set(batchDrafts.map((d) => d.tempId)),
+                      );
+                    }}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {batchDrafts.every((d) => batchExpandedIds.has(d.tempId))
+                      ? 'Collapse all'
+                      : 'Expand all'}
+                  </button>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                {capturePresets.some((p) => p.mode === 'new_entry') && (
+                  <SearchableOptionSelect
+                    value={batchStampPresetId}
+                    onChange={(nextPid) => handleStampPresetIntoBatch(nextPid)}
+                    placeholder="Stamp preset..."
+                    searchPlaceholder="Search entry presets..."
+                    ariaLabel="Stamp entry preset into batch"
+                    allowClear={false}
+                    className="w-[165px]"
+                    options={capturePresets
+                      .filter((p) => p.mode === 'new_entry')
+                      .map((p) => ({
+                        value: p.id,
+                        label: p.name,
+                        sublabel: kindsById.get(p.kindId ?? '')?.name ?? 'Preset',
+                        color: p.color,
+                      }))}
+                  />
+                )}
                 <SearchableOptionSelect
                   value={includeExistingId}
                   onChange={(nextId) => handleIncludeExistingInBatch(nextId)}
@@ -4469,13 +5227,15 @@ export function CaptureSurface({
                 />
                 <button
                   type="button"
-                  onClick={() =>
-                    setBatchDrafts((prev) => [
-                      makeEmptyBatchDraft(quickBulkKindId || defaultKindId),
-                      ...prev,
-                    ])
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] whitespace-nowrap"
+                  onClick={() => {
+                    const nextRow = makeEmptyBatchDraft(quickBulkKindId || defaultKindId);
+                    setBatchDrafts((prev) => [nextRow, ...prev]);
+                    setBatchExpandedIds((prev) => new Set(prev).add(nextRow.tempId));
+                    window.setTimeout(() => {
+                      batchNameInputRefs.current[nextRow.tempId]?.focus();
+                    }, 30);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Add entry
@@ -4543,9 +5303,46 @@ export function CaptureSurface({
               {batchDrafts.map((draft, idx) => {
                 const kind = kindsById.get(draft.kindId) ?? kinds[0];
                 const isExpanded = batchExpandedIds.has(draft.tempId);
-                const filledFieldCount =
+                const existingSnap =
+                  draft.isExisting && draft.existingEntryId
+                    ? getEntrySnapshot(
+                        index,
+                        entriesById,
+                        kindsById,
+                        draft.existingEntryId,
+                        chapter,
+                        { showFuture: true },
+                      )
+                    : null;
+                const existingActiveLinks =
+                  draft.isExisting && draft.existingEntryId
+                    ? selectCaptureActiveLinks(
+                        getEntryActiveRelationSummaries(
+                          index,
+                          draft.existingEntryId,
+                          chapter,
+                          entriesById,
+                          kindsById,
+                          relsById,
+                          activeLinksAtChapter,
+                        ),
+                      )
+                    : [];
+                const rowLinkCount = batchLinks.filter(
+                  (lk) =>
+                    lk.fromRef === `tmp:${draft.tempId}` ||
+                    (draft.existingEntryId && lk.fromRef === `ent:${draft.existingEntryId}`),
+                ).length;
+                const pendingPortrait = batchPendingPortraits[draft.tempId];
+                const filledProfileCount =
                   Object.values(draft.fields).filter((v) => v.trim()).length +
-                  draft.aliases.filter((a) => a.trim()).length;
+                  draft.aliases.filter((a) => a.trim()).length +
+                  (draft.quotes ?? []).filter((q) => q.trim()).length +
+                  (draft.notes ?? []).filter((n) => n.trim()).length +
+                  (draft.unlinks ?? []).length +
+                  (draft.renameTo?.trim() ? 1 : 0) +
+                  rowLinkCount +
+                  (pendingPortrait ? 1 : 0);
 
                 return (
                   <div
@@ -4554,36 +5351,52 @@ export function CaptureSurface({
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       {draft.isExisting ? (
-                        onPeekEntry && draft.existingEntryId ? (
-                          <button
-                            type="button"
-                            onClick={() => onPeekEntry(draft.existingEntryId!)}
-                            title={`Peek ${draft.name} sheet`}
-                            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
-                          >
-                            <span
-                              className="h-2 w-2 rounded-full"
-                              style={{ backgroundColor: kind?.color ?? 'var(--accent)' }}
+                        <div className="inline-flex items-center gap-1.5">
+                          {existingSnap && kind && (
+                            <EntryAvatar
+                              name={draft.name}
+                              kind={kind}
+                              mediaItem={
+                                existingSnap.pictureId
+                                  ? media.find(
+                                      (m) =>
+                                        m.id === existingSnap.pictureId && m.deletedAt === null,
+                                    ) ?? null
+                                  : null
+                              }
+                              size="sm"
                             />
-                            {draft.name}
-                            <span className="text-[10px] font-normal text-[var(--muted)]">
-                              Existing · {kind?.name}
+                          )}
+                          {onPeekEntry && draft.existingEntryId ? (
+                            <button
+                              type="button"
+                              onClick={() => onPeekEntry(draft.existingEntryId!)}
+                              title={`Peek ${draft.name} sheet`}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                            >
+                              {draft.name}
+                              <span className="text-[10px] font-normal text-[var(--muted)]">
+                                Existing · {kind?.name}
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-semibold text-[var(--text)]">
+                              {draft.name}
+                              <span className="text-[10px] font-normal text-[var(--muted)]">
+                                Existing · {kind?.name}
+                              </span>
                             </span>
-                          </button>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-semibold text-[var(--text)]">
-                            <span
-                              className="h-2 w-2 rounded-full"
-                              style={{ backgroundColor: kind?.color ?? 'var(--accent)' }}
-                            />
-                            {draft.name}
-                            <span className="text-[10px] font-normal text-[var(--muted)]">
-                              Existing · {kind?.name}
-                            </span>
-                          </span>
-                        )
+                          )}
+                        </div>
                       ) : (
                         <>
+                          {pendingPortrait && (
+                            <img
+                              src={pendingPortrait.previewUrl}
+                              alt=""
+                              className="h-7 w-7 rounded-md object-cover border border-[var(--border)] shrink-0"
+                            />
+                          )}
                           <div className="w-36 shrink-0">
                             <SearchableOptionSelect
                               value={draft.kindId}
@@ -4610,6 +5423,9 @@ export function CaptureSurface({
                             />
                           </div>
                           <input
+                            ref={(el) => {
+                              batchNameInputRefs.current[draft.tempId] = el;
+                            }}
                             type="text"
                             value={draft.name}
                             onChange={(e) =>
@@ -4633,7 +5449,11 @@ export function CaptureSurface({
                             description: e.target.value,
                           }))
                         }
-                        placeholder="Short description (optional)..."
+                        placeholder={
+                          existingSnap?.description
+                            ? `Update description (now: ${existingSnap.description.slice(0, 42)}…)`
+                            : 'Short description (optional)...'
+                        }
                         className="flex-[1.3] min-w-[160px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
                       />
 
@@ -4641,15 +5461,26 @@ export function CaptureSurface({
                         <button
                           type="button"
                           onClick={() => toggleBatchExpand(draft.tempId)}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                            isExpanded || filledFieldCount > 0
+                          aria-expanded={isExpanded}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                            isExpanded || filledProfileCount > 0
                               ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                               : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
                           }`}
                         >
                           <SlidersHorizontal className="h-3 w-3" />
-                          {kind?.name} fields
-                          {filledFieldCount > 0 ? ` (${filledFieldCount})` : ''}
+                          Profile
+                          {filledProfileCount > 0 ? ` (${filledProfileCount})` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDuplicateBatchRow(draft.tempId)}
+                          title="Duplicate this row with all fields, quotes, notes, and outgoing connections"
+                          aria-label={`Duplicate batch entry ${draft.name || idx + 1}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span className="hidden sm:inline">Duplicate</span>
                         </button>
                         {batchDrafts.length > 1 && (
                           <button
@@ -4665,9 +5496,20 @@ export function CaptureSurface({
                                     l.toRef !== `tmp:${draft.tempId}`,
                                 ),
                               );
+                              setBatchPendingPortraits((prev) => {
+                                if (!prev[draft.tempId]) return prev;
+                                try {
+                                  URL.revokeObjectURL(prev[draft.tempId].previewUrl);
+                                } catch {
+                                  // Ignore
+                                }
+                                const next = { ...prev };
+                                delete next[draft.tempId];
+                                return next;
+                              });
                             }}
                             aria-label="Remove entry from batch"
-                            className="rounded p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                            className="rounded p-1 text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -4694,71 +5536,47 @@ export function CaptureSurface({
                       />
                     )}
 
-                    {/* Expanded Kind-Specific Fields & Aliases */}
+                    {/* Expanded Full Tap-Parity Profile Editor */}
                     {isExpanded && kind && (
-                      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5 flex flex-col gap-2.5">
-                        <KindFieldsEditor
-                          kind={kind}
-                          values={draft.fields}
-                          entryRefs={draft.entryFieldRefs}
-                          kindsById={kindsById}
-                          visibleSnapshots={visibleSnapshots}
-                          batchOptions={batchDrafts
-                            .filter((other) => other.tempId !== draft.tempId && other.name.trim())
-                            .map((other) => ({
-                              tempId: other.tempId,
-                              kindId: other.kindId,
-                              name: other.name,
-                            }))}
-                          excludeEntryId={draft.existingEntryId}
-                          compact={compactMode}
-                          onChangeValue={(fid, val) =>
-                            updateBatchDraft(draft.tempId, (d) => ({
-                              ...d,
-                              fields: { ...d.fields, [fid]: val },
-                            }))
-                          }
-                          onChangeEntryRef={(fid, tok) =>
-                            updateBatchDraft(draft.tempId, (d) => ({
-                              ...d,
-                              entryFieldRefs: { ...(d.entryFieldRefs ?? {}), [fid]: tok },
-                            }))
-                          }
-                        />
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2">
-                          <input
-                            type="text"
-                            value={draft.aliases.join(', ')}
-                            onChange={(e) =>
-                              updateBatchDraft(draft.tempId, (d) => ({
-                                ...d,
-                                aliases: e.target.value
-                                  .split(',')
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
-                              }))
-                            }
-                            placeholder="Aliases / titles (comma-separated)..."
-                            className="flex-1 min-w-[160px] rounded-md border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--text)] outline-none"
-                          />
-                          {story.features.theories && (
-                            <label className="inline-flex items-center gap-1.5 text-xs text-[var(--muted)] cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(draft.suspected)}
-                                onChange={(e) =>
-                                  updateBatchDraft(draft.tempId, (d) => ({
-                                    ...d,
-                                    suspected: e.target.checked,
-                                  }))
-                                }
-                                className="accent-[var(--accent)]"
-                              />
-                              Theory (maybe)
-                            </label>
-                          )}
-                        </div>
-                      </div>
+                      <BatchEntryProfilePanel
+                        draft={draft}
+                        kind={kind}
+                        story={story}
+                        chapter={chapter}
+                        compactMode={compactMode}
+                        batchDrafts={batchDrafts}
+                        batchLinks={batchLinks}
+                        kindsById={kindsById}
+                        relsById={relsById}
+                        relationTypes={relationTypes}
+                        visibleSnapshots={visibleSnapshots}
+                        existingSnapshot={existingSnap}
+                        existingActiveLinks={existingActiveLinks}
+                        pendingPortrait={pendingPortrait}
+                        onUpdateDraft={(updater) => updateBatchDraft(draft.tempId, updater)}
+                        onAddRowLink={(initial) => addBatchLinkRow(initial)}
+                        onUpdateLink={(linkId, updater) =>
+                          setBatchLinks((prev) =>
+                            prev.map((item) => (item.id === linkId ? updater(item) : item)),
+                          )
+                        }
+                        onRemoveLink={(linkId) =>
+                          setBatchLinks((prev) => prev.filter((item) => item.id !== linkId))
+                        }
+                        onSetPendingPortrait={
+                          onAttachBatchPortraits
+                            ? (nextPortrait) =>
+                                setBatchPendingPortraits((prev) => {
+                                  const next = { ...prev };
+                                  if (nextPortrait) next[draft.tempId] = nextPortrait;
+                                  else delete next[draft.tempId];
+                                  return next;
+                                })
+                            : undefined
+                        }
+                        onOpenPortraitModal={onOpenPortraitModal}
+                        onResolveTargetKindId={getRefKindId}
+                      />
                     )}
                   </div>
                 );
@@ -4772,13 +5590,13 @@ export function CaptureSurface({
               <div className="flex items-center gap-1.5">
                 <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span className="text-xs font-semibold text-[var(--text)]">
-                  Connections ({batchLinks.length})
+                  All Batch Connections ({batchLinks.length})
                 </span>
               </div>
               <button
                 type="button"
-                onClick={addBatchLinkRow}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)]"
+                onClick={() => addBatchLinkRow()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
                 Add connection
@@ -4825,7 +5643,33 @@ export function CaptureSurface({
                       key={lk.id}
                       className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/50 p-2 flex flex-col gap-1.5"
                     >
-                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_1fr_0.9fr_auto] gap-1.5 items-center">
+                      <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr_1fr_1fr_0.9fr_auto] gap-1.5 items-center">
+                        {/* Link / End mode toggle */}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchLinks((prev) =>
+                              prev.map((item) =>
+                                item.id === lk.id
+                                  ? { ...item, mode: item.mode === 'unlink' ? 'link' : 'unlink' }
+                                  : item,
+                              ),
+                            )
+                          }
+                          title={
+                            lk.mode === 'unlink'
+                              ? 'Ending link (click to switch to Link)'
+                              : 'Adding link (click to switch to End/Unlink)'
+                          }
+                          className={`rounded-md border px-2 py-1 text-[10px] font-semibold uppercase tracking-wide cursor-pointer ${
+                            lk.mode === 'unlink'
+                              ? 'border-rose-500/50 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                              : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
+                          }`}
+                        >
+                          {lk.mode === 'unlink' ? 'End' : 'Link'}
+                        </button>
+
                         {/* From */}
                         <SearchableOptionSelect
                           value={lk.fromRef}
@@ -4948,19 +5792,23 @@ export function CaptureSurface({
                         />
 
                         {/* Role / Level */}
-                        <input
-                          type="text"
-                          value={lk.role}
-                          onChange={(e) =>
-                            setBatchLinks((prev) =>
-                              prev.map((item) =>
-                                item.id === lk.id ? { ...item, role: e.target.value } : item,
-                              ),
-                            )
-                          }
-                          placeholder={`${selectedRel?.roleLabel || 'Role / Level'} (opt)`}
-                          className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
-                        />
+                        {lk.mode !== 'unlink' ? (
+                          <input
+                            type="text"
+                            value={lk.role}
+                            onChange={(e) =>
+                              setBatchLinks((prev) =>
+                                prev.map((item) =>
+                                  item.id === lk.id ? { ...item, role: e.target.value } : item,
+                                ),
+                              )
+                            }
+                            placeholder={`${selectedRel?.roleLabel || 'Role / Level'} (opt)`}
+                            className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
+                          />
+                        ) : (
+                          <span className="text-[11px] text-[var(--muted)] px-1">Ends link</span>
+                        )}
 
                         <button
                           type="button"
@@ -4968,13 +5816,51 @@ export function CaptureSurface({
                             setBatchLinks((prev) => prev.filter((item) => item.id !== lk.id))
                           }
                           aria-label="Remove connection"
-                          className="p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                          className="p-1 text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
 
-                      {rolePresets.length > 0 && (
+                      {lk.mode !== 'unlink' && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={lk.note ?? ''}
+                            onChange={(e) =>
+                              setBatchLinks((prev) =>
+                                prev.map((item) =>
+                                  item.id === lk.id ? { ...item, note: e.target.value } : item,
+                                ),
+                              )
+                            }
+                            placeholder="Context note (optional)..."
+                            aria-label="Connection context note"
+                            className="flex-1 min-w-[140px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                          {story.features.theories && (
+                            <label className="inline-flex items-center gap-1 text-[11px] text-[var(--muted)] cursor-pointer shrink-0">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(lk.suspected)}
+                                onChange={(e) =>
+                                  setBatchLinks((prev) =>
+                                    prev.map((item) =>
+                                      item.id === lk.id
+                                        ? { ...item, suspected: e.target.checked }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                                className="accent-[var(--accent)]"
+                              />
+                              Theory
+                            </label>
+                          )}
+                        </div>
+                      )}
+
+                      {lk.mode !== 'unlink' && rolePresets.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1">
                           <span className="text-[10px] text-[var(--muted)]">
                             {selectedRel?.roleLabel || 'Role'}:
@@ -4992,7 +5878,7 @@ export function CaptureSurface({
                                   ),
                                 )
                               }
-                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
                                 lk.role === preset
                                   ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
                                   : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
@@ -5016,352 +5902,52 @@ export function CaptureSurface({
       {/* TEXT MODE (Smart Autocomplete: Entries, Kind Fields & Relations)   */}
       {/* ================================================================== */}
       {mode === 'text' && (
-        <div className="flex flex-col gap-2.5">
-          {/* Sigil & Helper Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex flex-wrap items-center gap-1">
-              {kinds.map((k) => (
-                <button
-                  key={k.id}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => insertAtCursor(k.sigil, 0, true)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-mono text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)]"
-                  title={`${k.name} (${k.sigil})`}
-                >
-                  <span style={{ color: k.color }}>{k.sigil}</span>
-                  {!compactMode && (
-                    <span className="font-sans text-[11px] font-normal text-[var(--muted)]">
-                      {k.name}
-                    </span>
-                  )}
-                </button>
-              ))}
-              {story.features.theories && (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => insertAtCursor('maybe ', 0, false)}
-                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-mono text-xs text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--text)]"
-                >
-                  maybe
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowSignatureHelp((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--accent)]"
-            >
-              <HelpCircle className="h-3.5 w-3.5" />
-              Syntax
-            </button>
-          </div>
-
-          {activeSignatureSpec && (
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs">
-              <span className="font-mono font-semibold text-[var(--accent)]">
-                {activeSignatureSpec.signature}
-              </span>
-              <span className="mx-2 text-[var(--muted)]">·</span>
-              <span className="text-[var(--muted)]">{activeSignatureSpec.description}</span>
-            </div>
-          )}
-
-          {/* Textarea with Kind-Aware Autocomplete */}
-          <div className="relative">
-            <textarea
-              ref={textareaRef}
-              value={textValue}
-              aria-label="Formula capture editor"
-              onChange={(e) => {
-                setTextValue(e.target.value);
-                setCursorPos(e.target.selectionStart ?? e.target.value.length);
-                setAutocompleteOpen(true);
-              }}
-              onClick={(e) => {
-                const pos = e.currentTarget.selectionStart ?? textValue.length;
-                setCursorPos(pos);
-              }}
-              onKeyUp={(e) => {
-                if (['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) return;
-                const pos = e.currentTarget.selectionStart ?? textValue.length;
-                setCursorPos(pos);
-              }}
-              onBlur={() => {
-                window.setTimeout(() => setAutocompleteOpen(false), 120);
-              }}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  handleApply();
-                  return;
-                }
-                if (autocompleteSuggestions.length > 0 && autocompleteOpen) {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setAutocompleteIdx((i) => (i + 1) % autocompleteSuggestions.length);
-                    return;
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setAutocompleteIdx(
-                      (i) => (i - 1 + autocompleteSuggestions.length) % autocompleteSuggestions.length,
-                    );
-                    return;
-                  }
-                  if (e.key === 'Tab' || e.key === 'Enter') {
-                    e.preventDefault();
-                    const picked =
-                      autocompleteSuggestions[autocompleteIdx] ?? autocompleteSuggestions[0];
-                    if (picked) {
-                      insertAtCursor(picked.insert, picked.replaceLen, false);
-                    }
-                    return;
-                  }
-                }
-                if (e.key === 'Escape') setAutocompleteOpen(false);
-              }}
-              rows={compactMode ? 4 : 6}
-              placeholder={`Write quick lines or canonical formulas...\nTip: Type @Name. for Kind fields, @Name: "desc" to add a description, or @Name <verb> for relations`}
-              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 font-mono text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
-            />
-            {autocompleteSuggestions.length > 0 && (
-              <div
-                role="listbox"
-                aria-label="Formula suggestions"
-                className="absolute left-2 right-2 top-full z-20 mt-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-lg max-h-52 overflow-y-auto"
-              >
-                {autocompleteSuggestions.map((s, idx) => (
-                  <button
-                    key={s.label + s.sublabel}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === autocompleteIdx}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      insertAtCursor(s.insert, s.replaceLen, false);
-                    }}
-                    onMouseEnter={() => setAutocompleteIdx(idx)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                      idx === autocompleteIdx
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                        : 'hover:bg-[var(--surface-2)]'
-                    }`}
-                  >
-                    <span className="font-medium text-[var(--text)]">{s.label}</span>
-                    <span className="font-mono text-[11px] text-[var(--muted)]">{s.sublabel}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {showSignatureHelp && (
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 text-xs text-[var(--muted)] grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-              <div>
-                <code className="text-[var(--text)]">@Name: "desc"</code> — describe entry
-              </div>
-              <div>
-                <code className="text-[var(--text)]">@Name.field = val</code> — set field
-              </div>
-              <div>
-                <code className="text-[var(--text)]">@Name.list += val</code> — add list item
-              </div>
-              <div>
-                <code className="text-[var(--text)]">@A +#Group as "Role"</code> — join group
-              </div>
-              <div>
-                <code className="text-[var(--text)]">@A phrase @B as "Lvl"</code> — link entries
-              </div>
-              <div>
-                <code className="text-[var(--text)]">!"Event" @A at %Place</code> — log event
-              </div>
-              <div>
-                <code className="text-[var(--text)]">maybe ...</code> — log as theory
-              </div>
-              <div>
-                <code className="text-[var(--text)]">{story.vocabulary.unitShort} 12: "Title"</code>{' '}
-                — set chapter
-              </div>
-            </div>
-          )}
-
-          {recentFormulas.length > 0 && !textValue.trim() && !compactMode && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-[var(--muted)]">Recent:</span>
-              {recentFormulas.slice(0, 4).map((f, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => setTextValue(f)}
-                  className="max-w-[200px] truncate rounded-md border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
-                >
-                  {f}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <CaptureTextModePanel
+          story={story}
+          kinds={kinds}
+          compactMode={compactMode}
+          textValue={textValue}
+          onTextChange={(nextVal, pos) => {
+            setTextValue(nextVal);
+            setCursorPos(pos);
+            setAutocompleteOpen(true);
+          }}
+          onCursorPosChange={setCursorPos}
+          textareaRef={textareaRef}
+          autocompleteOpen={autocompleteOpen}
+          onSetAutocompleteOpen={setAutocompleteOpen}
+          autocompleteIdx={autocompleteIdx}
+          onSetAutocompleteIdx={setAutocompleteIdx}
+          autocompleteSuggestions={autocompleteSuggestions}
+          activeSignatureSpec={activeSignatureSpec}
+          showSignatureHelp={showSignatureHelp}
+          onToggleSignatureHelp={() => setShowSignatureHelp((v) => !v)}
+          recentFormulas={recentFormulas}
+          onPickRecentFormula={setTextValue}
+          onInsertAtCursor={insertAtCursor}
+          onApply={handleApply}
+        />
       )}
 
       {/* Live Preview & Diagnostics */}
       {plan && (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 flex flex-col gap-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-[var(--text)]">
-              Preview · {plan.validCount} of {plan.statements.length} ready
-            </span>
-            <div className="flex items-center gap-3">
-              {plan.stubEntries.length > 0 && (
-                <span className="text-[var(--accent)]">
-                  +{plan.stubEntries.length} new{' '}
-                  {plan.stubEntries.length === 1 ? 'entry' : 'entries'}
-                </span>
-              )}
-              {mode === 'batch' && batchCompiledItems.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => handleSwitchMode('text')}
-                  className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
-                >
-                  Edit in Text
-                  <ArrowRight className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5 max-h-44 overflow-y-auto">
-            {plan.statements.map((stmt) => (
-              <div
-                key={stmt.statementId}
-                className="flex flex-col gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
-              >
-                <div className="flex items-start gap-2">
-                  {stmt.valid ? (
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
-                  ) : stmt.diagnostics.some((d) => d.severity === 'error') ? (
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--danger)]" />
-                  ) : (
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
-                  )}
-                  {onPeekEntry ? (
-                    <ClickableFormulaText
-                      text={stmt.plainPreview || stmt.rawText}
-                      entries={entries}
-                      kinds={kinds}
-                      onClickEntry={onPeekEntry}
-                      matchPlainNames
-                      className="text-[var(--text)]"
-                    />
-                  ) : (
-                    <span className="text-[var(--text)]">{stmt.plainPreview || stmt.rawText}</span>
-                  )}
-                </div>
-
-                {stmt.diagnostics.map((d, di) => (
-                  <div
-                    key={di}
-                    className={`ml-5 flex flex-col gap-1 text-[11px] ${
-                      d.severity === 'error' ? 'text-[var(--danger)]' : 'text-[var(--warning)]'
-                    }`}
-                  >
-                    <div>
-                      {d.headline}
-                      {d.detail ? ` — ${d.detail}` : ''}
-                    </div>
-                    {(d.quickFixes.length > 0 ||
-                      (organicActions &&
-                        isOrganicTriggerEnabled(story, 'consoleUnknownSyntax', 'console_unknown_syntax') &&
-                        (d.code === 'E_UNKNOWN_SIGIL' ||
-                          d.code === 'W_NEW_RELATION' ||
-                          d.code === 'E_ROLE_UNASSIGNED'))) && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {d.quickFixes.map((fix, fi) => (
-                          <button
-                            key={fi}
-                            type="button"
-                            onClick={() => handleQuickFix(fix, d)}
-                            className="rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-90 cursor-pointer"
-                          >
-                            {fix.label}
-                          </button>
-                        ))}
-                        {organicActions &&
-                          isOrganicTriggerEnabled(story, 'consoleUnknownSyntax', 'console_unknown_syntax') &&
-                          d.code === 'E_UNKNOWN_SIGIL' && (() => {
-                            const sigilMatch = d.headline.match(/["'`]([^"'`\s])["'`]/);
-                            const sigilChar = sigilMatch ? sigilMatch[1] : '';
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => setMiniKindModal({ sigil: sigilChar })}
-                                className="inline-flex items-center gap-1 rounded-md border border-emerald-500/60 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
-                              >
-                                <Sparkles className="h-3 w-3" />
-                                Create Kind {sigilChar ? `for "${sigilChar}"` : ''} in Mini-Studio…
-                              </button>
-                            );
-                          })()}
-                        {organicActions &&
-                          isOrganicTriggerEnabled(story, 'consoleUnknownSyntax', 'console_unknown_syntax') &&
-                          (d.code === 'W_NEW_RELATION' || d.code === 'E_ROLE_UNASSIGNED') && (() => {
-                            const phraseMatch =
-                              d.headline.match(/["'“]([^"'”]+)["'”]/) ??
-                              d.detail?.match(/["'“]([^"'”]+)["'”]/);
-                            const phraseGuess = phraseMatch ? phraseMatch[1] : '';
-                            const activeRels = relationTypes.filter((r) => !r.archived);
-                            return (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => setMiniRelModal({ name: phraseGuess })}
-                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:opacity-90 cursor-pointer"
-                                >
-                                  <Sparkles className="h-3 w-3" />
-                                  Design {phraseGuess ? `"${phraseGuess}"` : 'Relation'} in Mini-Studio…
-                                </button>
-                                {d.code === 'W_NEW_RELATION' && phraseGuess && activeRels.length > 0 && (
-                                  <span className="inline-flex items-center gap-1">
-                                    <select
-                                      value={addPhraseRelId}
-                                      onChange={(e) => {
-                                        const rid = e.target.value;
-                                        setAddPhraseRelId('');
-                                        const targetRel = activeRels.find((r) => r.id === rid);
-                                        if (!targetRel) return;
-                                        organicActions.saveRelationAndMaybeLink({
-                                          relation: {
-                                            ...targetRel,
-                                            phrases: Array.from(new Set([...targetRel.phrases, phraseGuess])),
-                                          },
-                                          isNew: false,
-                                        });
-                                      }}
-                                      aria-label={`Add phrase ${phraseGuess} to existing relation`}
-                                      className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
-                                    >
-                                      <option value="">+ Add phrase to existing…</option>
-                                      {activeRels.map((r) => (
-                                        <option key={r.id} value={r.id}>
-                                          {r.name}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </span>
-                                )}
-                              </>
-                            );
-                          })()}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
+        <CapturePlanPreview
+          story={story}
+          plan={plan}
+          mode={mode}
+          hasBatchCompiledItems={batchCompiledItems.length > 0}
+          entries={entries}
+          kinds={kinds}
+          relationTypes={relationTypes}
+          organicActions={organicActions}
+          addPhraseRelId={addPhraseRelId}
+          onSetAddPhraseRelId={setAddPhraseRelId}
+          onEditInText={() => handleSwitchMode('text')}
+          onPeekEntry={onPeekEntry}
+          onQuickFix={handleQuickFix}
+          onOpenMiniKind={(sigil) => setMiniKindModal({ sigil })}
+          onOpenMiniRelation={(name) => setMiniRelModal({ name })}
+        />
       )}
 
       {/* Footer Apply Action */}

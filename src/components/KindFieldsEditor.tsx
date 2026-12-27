@@ -16,6 +16,8 @@ export interface BatchEntryOption {
 interface KindFieldsEditorProps {
   kind: Kind;
   values: Record<string, string>;
+  /** Optional current snapshot values for existing entries (displayed as read-only context hints) */
+  currentValues?: Record<string, string>;
   entryRefs?: Record<string, string>;
   kindsById: Map<string, Kind>;
   visibleSnapshots: EntrySnapshot[];
@@ -29,6 +31,7 @@ interface KindFieldsEditorProps {
 export function KindFieldsEditor({
   kind,
   values,
+  currentValues,
   entryRefs = {},
   kindsById,
   visibleSnapshots,
@@ -57,15 +60,18 @@ export function KindFieldsEditor({
           <div className="flex flex-wrap gap-1">
             {field.choices.map((c) => {
               const selected = val === c.value;
+              const isCurrent = !val && currentValues?.[field.id] === c.value;
               return (
                 <button
                   key={c.value}
                   type="button"
                   onClick={() => onChangeValue(field.id, selected ? '' : c.value)}
-                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                     selected
                       ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
+                      : isCurrent
+                        ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)]/50 text-[var(--ink)] hover:border-[var(--accent)]'
+                        : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
                   }`}
                 >
                   {c.label ? `${c.value} (${c.label})` : c.value}
@@ -223,22 +229,33 @@ export function KindFieldsEditor({
     >
       {activeFields.map((field) => {
         const spanFull = field.type === 'choice' && field.choices.length <= 7;
+        const currentHint = currentValues?.[field.id];
         return (
           <div
             key={field.id}
             className={`flex flex-col gap-1 ${spanFull && !compact ? 'sm:col-span-2' : ''}`}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+              <span className="text-[11px] font-semibold text-[var(--ink-muted)] truncate">
                 {field.label}
                 {field.type === 'choice' && field.ordered ? ' · Ladder' : ''}
                 {field.type === 'list' ? ' · List' : ''}
               </span>
-              {field.type === 'entry' && field.entryKindId && (
-                <span className="text-[10px] text-[var(--ink-muted)]">
-                  {kindsById.get(field.entryKindId)?.name}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {currentHint && (
+                  <span
+                    className="text-[10px] text-[var(--ink-muted)] truncate max-w-[140px]"
+                    title={`Current value: ${currentHint}`}
+                  >
+                    Now: <strong className="font-medium text-[var(--ink)]">{currentHint}</strong>
+                  </span>
+                )}
+                {field.type === 'entry' && field.entryKindId && (
+                  <span className="text-[10px] text-[var(--ink-muted)]">
+                    {kindsById.get(field.entryKindId)?.name}
+                  </span>
+                )}
+              </div>
             </div>
             {renderFieldInput(field)}
           </div>

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { createInitialDatabase } from '../data/seedAndFixtures';
 import { applySeedStoryAppearances, matchBuiltinAppearanceProfile } from './storyAppearanceSeeder';
 
-test('applySeedStoryAppearances assigns distinct tailored identities to all 4 built-in stories', () => {
+test('applySeedStoryAppearances assigns distinct tailored identities to all built-in stories', () => {
   const db = createInitialDatabase();
-  assert.equal(db.stories.length, 4);
+  assert.ok(db.stories.length >= 4, `Expected at least 4 built-in stories, got ${db.stories.length}`);
 
   const byKey = new Map(
     db.stories.map((s) => [matchBuiltinAppearanceProfile(s)?.key ?? s.name, s]),

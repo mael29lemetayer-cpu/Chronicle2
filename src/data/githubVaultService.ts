@@ -35,7 +35,13 @@ const GITHUB_API = 'https://api.github.com';
 const VAULT_STORAGE_KEY = 'chronicle_github_vault_cfg_v1';
 
 export interface GitHubVaultProgress {
-  phase: 'checking' | 'uploading_stories' | 'downloading_stories' | 'uploading_media' | 'downloading_media';
+  phase:
+    | 'checking'
+    | 'uploading_stories'
+    | 'deleting_stories'
+    | 'downloading_stories'
+    | 'uploading_media'
+    | 'downloading_media';
   completed: number;
   total: number;
 }
@@ -44,6 +50,7 @@ export interface GitHubVaultTracker {
   revision: number;
   workspaceHash: string | null;
   storyHashes: Map<string, string>;
+  knownStoryIds: Set<string>;
   fileShas: Map<string, string>;
   mediaKeys: Record<string, GitHubVaultMediaMeta>;
 }
@@ -59,6 +66,7 @@ export interface GitHubVaultPullResult {
 
 export interface GitHubVaultPushResult {
   wroteStories: number;
+  deletedStories: number;
   uploadedImages: number;
   downloadedImages: number;
   revision: number;
@@ -71,6 +79,7 @@ export function createEmptyGitHubTracker(): GitHubVaultTracker {
     revision: 0,
     workspaceHash: null,
     storyHashes: new Map(),
+    knownStoryIds: new Set(),
     fileShas: new Map(),
     mediaKeys: {},
   };
@@ -259,6 +268,68 @@ async function putRepoFileBase64(
   return out.content?.sha || shaToUse || '';
 }
 
+async function deleteRepoFile(
+  config: GitHubVaultConfig,
+  filePath: string,
+  commitMessage: string,
+  knownSha?: string,
+): Promise<boolean> {
+  const encoded = encodePathSegments(filePath);
+  const urlPath = `/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/contents/${encoded}`;
+
+  let shaToUse = knownSha;
+  if (!shaToUse) {
+    const existing = await ghFetch(
+      config,
+      `${urlPath}?ref=${encodeURIComponent(config.branch)}`,
+    );
+    if (existing.status === 404) return false;
+    if (!existing.ok) {
+      const errBody = await existing.text().catch(() => '');
+      throw new Error(`GitHub ${existing.status}: ${errBody.slice(0, 200)}`);
+    }
+    const existingData = (await existing.json()) as { sha?: string };
+    shaToUse = existingData.sha;
+  }
+  if (!shaToUse) return false;
+
+  const attemptDelete = async (sha: string): Promise<Response> =>
+    ghFetch(config, urlPath, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: commitMessage,
+        sha,
+        branch: config.branch,
+      }),
+    });
+
+  let res = await attemptDelete(shaToUse);
+  if (res.status === 404) return false;
+
+  // Retry once on SHA drift
+  if (res.status === 409 || res.status === 422) {
+    const existing = await ghFetch(
+      config,
+      `${urlPath}?ref=${encodeURIComponent(config.branch)}`,
+    );
+    if (existing.status === 404) return false;
+    if (existing.ok) {
+      const existingData = (await existing.json()) as { sha?: string };
+      if (existingData.sha) {
+        res = await attemptDelete(existingData.sha);
+        if (res.status === 404) return false;
+      }
+    }
+  }
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`GitHub ${res.status}: ${errBody.slice(0, 220)}`);
+  }
+  return true;
+}
+
 /**
  * Verifies repository access, auto-resolves default branch if needed, and reads current manifest.
  */
@@ -345,16 +416,18 @@ export async function pullGitHubVaultSnapshot(
     tracker.fileShas.set(GITHUB_WORKSPACE_PATH, wsWrap.sha);
   }
 
-  const activeEntries = (manifest.stories ?? []).filter((s) => !s.deleted);
+  // Pull BOTH active and 30-day binned stories so deletions & restorations stay synced across devices
+  const manifestEntries = manifest.stories ?? [];
   const storyFiles: GitHubVaultStoryFile[] = [];
   onProgress?.({
     phase: 'downloading_stories',
     completed: 0,
-    total: Math.max(1, activeEntries.length),
+    total: Math.max(1, manifestEntries.length),
   });
 
-  for (let i = 0; i < activeEntries.length; i++) {
-    const entry = activeEntries[i];
+  for (let i = 0; i < manifestEntries.length; i++) {
+    const entry = manifestEntries[i];
+    tracker.knownStoryIds.add(entry.storyId);
     const path = buildGitHubStoryPath(entry.storyId);
     const storyWrap = await getRepoJsonFile<GitHubVaultStoryFile>(config, path);
     if (storyWrap) {
@@ -365,7 +438,7 @@ export async function pullGitHubVaultSnapshot(
     onProgress?.({
       phase: 'downloading_stories',
       completed: i + 1,
-      total: Math.max(1, activeEntries.length),
+      total: Math.max(1, manifestEntries.length),
     });
   }
 
@@ -439,12 +512,15 @@ export async function pushGitHubVaultSnapshot(
 
   onProgress?.({ phase: 'checking', completed: 0, total: 1 });
 
-  // Refresh remote manifest first if tracker hasn't loaded yet so we never clobber mediaKeys
+  // Refresh remote manifest first if tracker hasn't loaded yet so we never clobber mediaKeys or miss stale files
   if (!tracker.fileShas.has(GITHUB_MANIFEST_PATH)) {
     const existingManifest = await fetchGitHubVaultManifest(config);
     if (existingManifest) {
       tracker.fileShas.set(GITHUB_MANIFEST_PATH, existingManifest.sha);
       tracker.revision = Math.max(tracker.revision, existingManifest.manifest.revision || 0);
+      for (const s of existingManifest.manifest.stories ?? []) {
+        tracker.knownStoryIds.add(s.storyId);
+      }
       tracker.mediaKeys = {
         ...existingManifest.manifest.mediaKeys,
         ...tracker.mediaKeys,
@@ -454,8 +530,9 @@ export async function pushGitHubVaultSnapshot(
 
   let wroteAny = false;
   let wroteStories = 0;
+  let deletedStories = 0;
 
-  // 1. Workspace file
+  // 1. Workspace file (includes synced tombstones & dismissedSeedOrigins)
   const wsPayload = buildGitHubVaultWorkspacePayload(database);
   if (forceAll || tracker.workspaceHash !== wsPayload.workspaceHash) {
     const newSha = await putRepoFileBase64(
@@ -470,8 +547,9 @@ export async function pushGitHubVaultSnapshot(
     wroteAny = true;
   }
 
-  // 2. Changed stories only
+  // 2. Changed stories (both active and 30-day binned)
   const storyPayloads = database.stories.map((s) => buildGitHubVaultStoryPayload(database, s));
+  const localStoryIdSet = new Set(storyPayloads.map((p) => p.storyId));
   const dirtyStories = storyPayloads.filter(
     (p) => forceAll || tracker.storyHashes.get(p.storyId) !== p.contentHash,
   );
@@ -489,11 +567,14 @@ export async function pushGitHubVaultSnapshot(
         config,
         storyPath,
         encodeUtf8Base64(JSON.stringify(part)),
-        `Chronicle: sync story "${part.title}"`,
+        part.deleted
+          ? `Chronicle: move story "${part.title}" to 30-day bin`
+          : `Chronicle: sync story "${part.title}"`,
         tracker.fileShas.get(storyPath),
       );
       tracker.fileShas.set(storyPath, newSha);
       tracker.storyHashes.set(part.storyId, part.contentHash);
+      tracker.knownStoryIds.add(part.storyId);
       wroteStories += 1;
       wroteAny = true;
       onProgress?.({
@@ -504,11 +585,54 @@ export async function pushGitHubVaultSnapshot(
     }
   }
 
-  // 3. New portrait & map images (and pull any missing remote images locally)
+  // 2b. Permanently remove story JSON files from GitHub when stories were purged or deduplicated
+  const staleRemoteStoryIds = Array.from(tracker.knownStoryIds).filter(
+    (id) => !localStoryIdSet.has(id),
+  );
+  if (staleRemoteStoryIds.length > 0) {
+    onProgress?.({
+      phase: 'deleting_stories',
+      completed: 0,
+      total: staleRemoteStoryIds.length,
+    });
+    for (let i = 0; i < staleRemoteStoryIds.length; i++) {
+      const staleId = staleRemoteStoryIds[i];
+      const stalePath = buildGitHubStoryPath(staleId);
+      const removed = await deleteRepoFile(
+        config,
+        stalePath,
+        `Chronicle: permanently remove story ${staleId}`,
+        tracker.fileShas.get(stalePath),
+      );
+      tracker.knownStoryIds.delete(staleId);
+      tracker.storyHashes.delete(staleId);
+      tracker.fileShas.delete(stalePath);
+      if (removed) deletedStories += 1;
+      wroteAny = true;
+      onProgress?.({
+        phase: 'deleting_stories',
+        completed: i + 1,
+        total: staleRemoteStoryIds.length,
+      });
+    }
+  }
+
+  // 3. New portrait & map images (and clean up orphaned repo images after permanent story purge)
   let uploadedImages = 0;
   let downloadedImages = 0;
   if (config.syncImages) {
     const requiredKeys = collectDatabaseMediaKeys(database);
+    // Keep media keys referenced by binned stories too so restoring from 30-day bin keeps portraits/maps
+    for (const m of database.media) {
+      if (m.deletedAt === null && m.blobKey && localStoryIdSet.has(m.storyId)) {
+        requiredKeys.add(m.blobKey);
+      }
+    }
+    for (const sm of database.storyMaps ?? []) {
+      if (sm.deletedAt === null && sm.imageBlobKey && localStoryIdSet.has(sm.storyId)) {
+        requiredKeys.add(sm.imageBlobKey);
+      }
+    }
     const localBlobs = await listAllStoredBlobs();
     const localKeys = new Set(localBlobs.map((b) => b.key));
     const plan = planGitHubMediaSync(requiredKeys, localKeys, tracker.mediaKeys);
@@ -578,6 +702,27 @@ export async function pushGitHubVaultSnapshot(
         });
       }
     }
+    // When stories were permanently deleted, prune orphaned media blobs from GitHub repo too
+    if (deletedStories > 0) {
+      const orphanMediaEntries = Object.entries(tracker.mediaKeys).filter(
+        ([blobKey]) => !requiredKeys.has(blobKey),
+      );
+      for (const [blobKey, meta] of orphanMediaEntries) {
+        try {
+          await deleteRepoFile(
+            config,
+            meta.path,
+            `Chronicle: clean up unused media ${blobKey}`,
+            meta.sha ?? tracker.fileShas.get(meta.path),
+          );
+          delete tracker.mediaKeys[blobKey];
+          tracker.fileShas.delete(meta.path);
+          wroteAny = true;
+        } catch {
+          // Non-fatal: keep syncing manifest even if one orphan media delete fails
+        }
+      }
+    }
   }
 
   // 4. Write lightweight manifest cursor if anything changed (or vault is brand new)
@@ -616,6 +761,7 @@ export async function pushGitHubVaultSnapshot(
 
   return {
     wroteStories,
+    deletedStories,
     uploadedImages,
     downloadedImages,
     revision: tracker.revision,

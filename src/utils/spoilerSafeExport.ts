@@ -82,18 +82,43 @@ function collectDisplayRelations(
   return out;
 }
 
+async function resolveStandaloneImageSrc(url?: string | null): Promise<string | null> {
+  if (!url) return null;
+  if (url.startsWith('data:image/')) return url;
+  if (url.startsWith('https://') || url.startsWith('http://')) return url;
+  if (url.startsWith('blob:')) {
+    try {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      return await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
- * Downloads a clean, self-contained, spoiler-capped editorial HTML dossier.
+ * Pure builder for a self-contained, spoiler-capped editorial HTML dossier.
+ * Rejects ephemeral `blob:` URLs so exported HTML files never contain broken session links.
  */
-export function exportEntrySpoilerSafeHtml(payload: SpoilerSafeExportPayload): void {
-  const { story, snapshot, chapter, activeLinks, entriesById, relationTypesById, portraitUrl, coverUrl } =
-    payload;
+export function buildEntrySpoilerSafeHtml(payload: SpoilerSafeExportPayload): string {
+  const { story, snapshot, chapter, activeLinks, entriesById, relationTypesById } = payload;
+  const portraitUrl =
+    payload.portraitUrl && !payload.portraitUrl.startsWith('blob:') ? payload.portraitUrl : null;
+  const coverUrl =
+    payload.coverUrl && !payload.coverUrl.startsWith('blob:') ? payload.coverUrl : null;
   const chLabel = formatUnitLabel(story.vocabulary.unitSingular, chapter);
   const fields = collectDisplayFields(snapshot);
   const relations = collectDisplayRelations(snapshot, activeLinks, entriesById, relationTypesById);
   const aliases = snapshot.aliases.map((a) => a.name);
 
-  const html = `<!doctype html>
+  return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -165,11 +190,33 @@ export function exportEntrySpoilerSafeHtml(payload: SpoilerSafeExportPayload): v
   </article>
 </body>
 </html>`;
+}
 
-  const slug = snapshot.entry.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'entry';
+/**
+ * Downloads a clean, self-contained, spoiler-capped editorial HTML dossier
+ * with portraits and banners embedded as portable inline data URLs.
+ */
+export async function exportEntrySpoilerSafeHtml(
+  payload: SpoilerSafeExportPayload,
+): Promise<void> {
+  const [inlinePortrait, inlineCover] = await Promise.all([
+    resolveStandaloneImageSrc(payload.portraitUrl),
+    resolveStandaloneImageSrc(payload.coverUrl),
+  ]);
+  const html = buildEntrySpoilerSafeHtml({
+    ...payload,
+    portraitUrl: inlinePortrait,
+    coverUrl: inlineCover,
+  });
+
+  const slug =
+    payload.snapshot.entry.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'entry';
   triggerDownload(
     new Blob([html], { type: 'text/html;charset=utf-8' }),
-    `${slug}-ch${chapter}-dossier.html`,
+    `${slug}-ch${payload.chapter}-dossier.html`,
   );
 }
 

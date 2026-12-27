@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownWideNarrow,
   ArrowLeft,
+  ArrowLeftRight,
+  ArrowUpNarrowWide,
   ArrowUpRight,
   BarChart3,
   Camera,
@@ -19,11 +22,13 @@ import {
   ImagePlus,
   Layers,
   Link2,
+  List,
   MoreHorizontal,
   Pin,
   Plus,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Trash2,
   UserPlus,
   X,
@@ -39,6 +44,7 @@ import type {
   MediaItem,
   NoteItem,
   RelationType,
+  RoleHierarchyTier,
   Story,
   UnitNumber,
 } from '../types/chronicle';
@@ -90,6 +96,24 @@ import {
   type SheetFilterContext,
 } from '../utils/entrySheetFilters';
 import { buildDefaultLedgerColumns, DEFAULT_SCHEMA_QUERY } from '../utils/folioEngine';
+import { OrgHierarchyChart, RoleLadderEditor } from './RoleHierarchyComponents';
+import { StandardFilterBar } from './StandardFilterBar';
+import {
+  addRoleToHierarchy,
+  flattenHierarchyRoles,
+  getEffectiveRoleHierarchy,
+  groupMembersByHierarchy,
+  type HierarchyMemberItem,
+  type HierarchySubGroupItem,
+} from '../utils/roleHierarchy';
+import {
+  buildRoleUpdateFormula,
+  buildSwitchAffiliationFormula,
+  formatOrdinalStint,
+  resolveRelationStints,
+  type AffiliationStint,
+} from '../utils/stintResolver';
+import { loadStoryPageMemory, saveStoryPageMemoryPatch } from '../utils/pageMemory';
 
 export interface RenameEntryPayload {
   mode: 'chapter_change' | 'fix_typo';
@@ -118,6 +142,7 @@ interface EntrySheetViewProps {
   onOpenCaptureForEntry: (id: string) => void;
   onUpdateLinkRole?: (formula: string, chapter: UnitNumber) => void;
   onRunQuickFormula?: (script: string, chapter: UnitNumber) => void;
+  onUpdateEntryRoleHierarchy?: (entryId: string, tiers: RoleHierarchyTier[] | null) => void;
   onEditStatement: (statementId: string, formulaText: string, chapter: UnitNumber) => void;
   onDeleteStatement: (statementId: string, cascade: boolean) => void;
   onUndoBatch?: (batchId: string) => void;
@@ -173,6 +198,7 @@ export function EntrySheetView({
   onOpenCaptureForEntry,
   onUpdateLinkRole,
   onRunQuickFormula,
+  onUpdateEntryRoleHierarchy,
   onEditStatement,
   onDeleteStatement,
   onUndoBatch,
@@ -221,6 +247,19 @@ export function EntrySheetView({
   );
   const [includeSubGroups, setIncludeSubGroups] = useState(true);
   const [hideTheories, setHideTheories] = useState(false);
+  const [historySortDirection, setHistorySortDirection] = useState<'asc' | 'desc'>(
+    () => loadStoryPageMemory(story.id).entryHistorySortDirection ?? 'asc',
+  );
+  useEffect(() => {
+    setHistorySortDirection(loadStoryPageMemory(story.id).entryHistorySortDirection ?? 'asc');
+  }, [story.id]);
+  const toggleHistorySortDirection = () => {
+    setHistorySortDirection((prev) => {
+      const next = prev === 'asc' ? 'desc' : 'asc';
+      saveStoryPageMemoryPatch(story.id, { entryHistorySortDirection: next });
+      return next;
+    });
+  };
   const [menuOpen, setMenuOpen] = useState(false);
   const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
   const [editingFieldId, setEditingFieldId] = useState<string | null>(null);
@@ -241,12 +280,29 @@ export function EntrySheetView({
   const [globalKindFilter, setGlobalKindFilter] = useState<string>('');
   const [pathExplorerOpen, setPathExplorerOpen] = useState(false);
   const [pathTargetId, setPathTargetId] = useState<string | null>(null);
+  const [membersViewMode, setMembersViewMode] = useState<'ladder' | 'chart' | 'list'>('ladder');
+  const [editingLadder, setEditingLadder] = useState(false);
+  const [assigningMemberRoleId, setAssigningMemberRoleId] = useState<string | null>(null);
+  const [switchingRel, setSwitchingRel] = useState<{
+    sectionKey: string;
+    oldTargetId: string;
+    oldTargetName: string;
+    oldTargetSigil: string;
+    rel: RelationType;
+  } | null>(null);
+  const [switchNewTargetId, setSwitchNewTargetId] = useState('');
+  const [switchNewRole, setSwitchNewRole] = useState('');
 
   useEffect(() => {
     setSectionFilters({});
     setSectionFilterOpen({});
     setGlobalKindFilter('');
     setPathTargetId(null);
+    setEditingLadder(false);
+    setAssigningMemberRoleId(null);
+    setSwitchingRel(null);
+    setSwitchNewTargetId('');
+    setSwitchNewRole('');
   }, [entryId]);
 
   const quickFormula = onRunQuickFormula ?? onUpdateLinkRole;
@@ -389,6 +445,11 @@ export function EntrySheetView({
         end: UnitNumber;
         role?: string;
       }>;
+      stints: {
+        activeStints: AffiliationStint[];
+        pastStints: AffiliationStint[];
+        chronologicalTimeline: AffiliationStint[];
+      };
     }> = [];
 
     for (const rel of relationTypes) {
@@ -478,6 +539,16 @@ export function EntrySheetView({
       }
 
       if (outItems.length > 0 || outPast.length > 0) {
+        const stints = resolveRelationStints({
+          index,
+          subjectIds: subjectIdsForRollup,
+          relationType: rel,
+          direction: 'out',
+          viewChapter: story.viewChapter,
+          entriesById,
+          kindsById,
+          hideTheories,
+        });
         sections.push({
           key: `${rel.id}_out`,
           rel,
@@ -485,9 +556,20 @@ export function EntrySheetView({
           heading: rel.sheetHeading || rel.name,
           items: outItems,
           pastItems: outPast,
+          stints,
         });
       }
       if ((inItems.length > 0 || inPast.length > 0) && !(snap.kind.isGroup && rel.hierarchy)) {
+        const stints = resolveRelationStints({
+          index,
+          subjectIds: subjectIdsForRollup,
+          relationType: rel,
+          direction: 'in',
+          viewChapter: story.viewChapter,
+          entriesById,
+          kindsById,
+          hideTheories,
+        });
         sections.push({
           key: `${rel.id}_in`,
           rel,
@@ -495,6 +577,7 @@ export function EntrySheetView({
           heading: rel.sheetReverseHeading || rel.reverseName,
           items: inItems,
           pastItems: inPast,
+          stints,
         });
       }
     }
@@ -890,6 +973,20 @@ export function EntrySheetView({
             Update
           </button>
 
+          {story.features.pictures && snap.kind.allowPortrait !== false && onSavePortrait && (
+            <button
+              type="button"
+              onClick={() => {
+                setPortraitModalMediaId(null);
+                setPortraitModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--surface-subtle)] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              Portrait
+            </button>
+          )}
+
           {story.features.map && snap.kind.linkable && (
             <button
               type="button"
@@ -1089,7 +1186,7 @@ export function EntrySheetView({
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
-                    exportEntrySpoilerSafeHtml({
+                    void exportEntrySpoilerSafeHtml({
                       story,
                       snapshot: snap,
                       chapter: story.viewChapter,
@@ -1414,12 +1511,40 @@ export function EntrySheetView({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+            <button
+              type="button"
+              onClick={toggleHistorySortDirection}
+              aria-pressed={historySortDirection === 'desc'}
+              aria-label={
+                historySortDirection === 'desc'
+                  ? 'Entry history sorted newest first. Switch to oldest first.'
+                  : 'Entry history sorted oldest first. Switch to newest first.'
+              }
+              title="Reverse order of events, quotes, notes, field history, and log lines on this sheet"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                historySortDirection === 'desc'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border)] bg-[var(--canvas)] text-[var(--ink)] hover:border-[var(--accent)]'
+              }`}
+            >
+              {historySortDirection === 'desc' ? (
+                <>
+                  <ArrowDownWideNarrow className="w-3 h-3 shrink-0" />
+                  Newest first
+                </>
+              ) : (
+                <>
+                  <ArrowUpNarrowWide className="w-3 h-3 shrink-0" />
+                  Oldest first
+                </>
+              )}
+            </button>
             <button
               type="button"
               onClick={() => setPathExplorerOpen((v) => !v)}
               aria-expanded={pathExplorerOpen}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                 pathExplorerOpen
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                   : 'border-[var(--border)] bg-[var(--canvas)] text-[var(--ink)] hover:border-[var(--accent)]'
@@ -1434,7 +1559,7 @@ export function EntrySheetView({
                 onClick={() =>
                   handleOpenSectionInFolio(`${snap.entry.name} — Connected Entries`)
                 }
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap cursor-pointer"
               >
                 <BarChart3 className="w-3 h-3" />
                 Open in Folio
@@ -2086,7 +2211,10 @@ export function EntrySheetView({
                         )}
                         {isHistoryOpen && (
                           <div className="mt-2.5 pt-2 border-t border-[var(--border)] divide-y divide-[var(--border)]/60">
-                            {fData.history.map((h) => {
+                            {(historySortDirection === 'desc'
+                              ? fData.history.slice().reverse()
+                              : fData.history
+                            ).map((h) => {
                               const histOp = db.logs.find(
                                 (l) => l.statementId === h.statementId && l.deletedAt === null,
                               );
@@ -2602,9 +2730,17 @@ export function EntrySheetView({
           }
 
           if (sec.type === 'members') {
+            // Strictly gated to Kinds with `isGroup` enabled
             if (!snap.kind.isGroup) return null;
             const memKey = `members_${sec.id}`;
             const memFilter = getSectionFilter(memKey);
+            const latestCh = Math.max(index.maxChapter, story.readingChapter);
+            const effectiveHierarchy = getEffectiveRoleHierarchy(snap.kind, snap.entry);
+            const hierarchyRel =
+              relationTypes.find((r) => !r.archived && r.id === story.roleMap.membership) ??
+              relationTypes.find((r) => !r.archived && r.hierarchy) ??
+              null;
+
             const memItems: SheetConnectionItem[] = groupMembers
               .map((m) => {
                 const ent = entriesById.get(m.entryId);
@@ -2632,35 +2768,148 @@ export function EntrySheetView({
               sheetFilterCtx,
             );
             const memByEntryId = new Map(groupMembers.map((m) => [m.entryId, m]));
-            const memFilterActive = isConnectionFilterActive(effectiveMemFilter);
-            const memFilterExpanded = Boolean(sectionFilterOpen[memKey]) || memFilterActive;
+            const memActiveSecondaryCount = [
+              Boolean(effectiveMemFilter.kindId),
+              Boolean(effectiveMemFilter.role),
+              Boolean(effectiveMemFilter.fieldId && effectiveMemFilter.fieldValue),
+              effectiveMemFilter.status !== 'all',
+              effectiveMemFilter.sort !== 'az',
+            ].filter(Boolean).length;
+            const memFilterExpanded = Boolean(sectionFilterOpen[memKey]);
             const selectedMemField = memFacets.filterableFields.find(
               (f) => f.id === effectiveMemFilter.fieldId,
             );
+
+            // Build structured hierarchy items & direct child sub-groups (strictly Group entries)
+            const hierarchyMembers: HierarchyMemberItem[] = filteredMemberItems
+              .filter((item) => !item.otherKind?.isGroup)
+              .map((item) => {
+                const m = memByEntryId.get(item.otherId);
+                const parent = m && m.depth > 1 ? entriesById.get(m.directParentId) : undefined;
+                const memSnap = sheetFilterCtx.snapshotsById.get(item.otherId);
+                return {
+                  entryId: item.otherId,
+                  name: item.otherName,
+                  kindColor: item.otherKind?.color ?? 'var(--accent)',
+                  kindSigil: item.otherKind?.sigil ?? '',
+                  pictureId: memSnap?.pictureId ?? null,
+                  role: item.role,
+                  viaGroupName: parent?.name,
+                };
+              });
+
+            const directSubGroups: HierarchySubGroupItem[] = groupMembers
+              .filter((m) => {
+                const ent = entriesById.get(m.entryId);
+                const k = ent ? kindsById.get(ent.kindId) : undefined;
+                return m.depth === 1 && Boolean(k?.isGroup);
+              })
+              .map((m) => {
+                const ent = entriesById.get(m.entryId)!;
+                const k = kindsById.get(ent.kindId);
+                const subMemberCount = groupMembers.filter(
+                  (d) => d.directParentId === m.entryId,
+                ).length;
+                return {
+                  entryId: m.entryId,
+                  name: ent.name,
+                  color: k?.color ?? snap.kind.color,
+                  memberCount: subMemberCount,
+                };
+              });
+
+            const groupedHierarchy = groupMembersByHierarchy(
+              effectiveHierarchy.tiers,
+              hierarchyMembers,
+            );
+            const knownRoles = flattenHierarchyRoles(effectiveHierarchy.tiers);
+
+            const handleAssignMemberRole = (member: HierarchyMemberItem, nextRole: string) => {
+              if (!quickFormula || !hierarchyRel) return;
+              const formula = buildRoleUpdateFormula({
+                story,
+                memberKindSigil: member.kindSigil,
+                memberName: member.name,
+                orgKindSigil: snap.kind.sigil,
+                orgName: snap.entry.name,
+                relationType: hierarchyRel,
+                newRole: nextRole,
+              });
+              quickFormula(formula, latestCh);
+              setAssigningMemberRoleId(null);
+            };
 
             return renderCard(
               sec.id,
               sec.title
                 ? `${sec.title} (${filteredMemberItems.length}${filteredMemberItems.length !== groupMembers.length ? ` / ${groupMembers.length}` : ''})`
-                : `Members (${filteredMemberItems.length}${filteredMemberItems.length !== groupMembers.length ? ` / ${groupMembers.length}` : ''})`,
+                : `Members & Hierarchy (${filteredMemberItems.length}${filteredMemberItems.length !== groupMembers.length ? ` / ${groupMembers.length}` : ''})`,
               sec.collapsed,
-              <div className="flex flex-wrap items-center gap-2">
-                {groupMembers.length >= 2 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  role="tablist"
+                  aria-label="Organization hierarchy view"
+                  className="inline-flex rounded-md border border-[var(--border)] bg-[var(--canvas)] p-0.5 text-[11px]"
+                >
                   <button
                     type="button"
-                    onClick={() =>
-                      setSectionFilterOpen((prev) => ({ ...prev, [memKey]: !memFilterExpanded }))
-                    }
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
-                      memFilterActive
+                    role="tab"
+                    aria-selected={membersViewMode === 'ladder'}
+                    onClick={() => setMembersViewMode('ladder')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium whitespace-nowrap cursor-pointer ${
+                      membersViewMode === 'ladder'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <Layers className="w-3 h-3" />
+                    Ladder
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={membersViewMode === 'chart'}
+                    onClick={() => setMembersViewMode('chart')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium whitespace-nowrap cursor-pointer ${
+                      membersViewMode === 'chart'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    Org Chart
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={membersViewMode === 'list'}
+                    onClick={() => setMembersViewMode('list')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium whitespace-nowrap cursor-pointer ${
+                      membersViewMode === 'list'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <List className="w-3 h-3" />
+                    List
+                  </button>
+                </div>
+
+                {onUpdateEntryRoleHierarchy && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingLadder((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                      editingLadder
                         ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'border-[var(--border)] bg-[var(--canvas)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
                     }`}
                   >
-                    <Filter className="w-3 h-3" />
-                    Filter & Sort
+                    <SlidersHorizontal className="w-3 h-3" />
+                    Edit Ladder
                   </button>
                 )}
+
                 {onOpenFolioWithWidget && groupMembers.length > 0 && (
                   <button
                     type="button"
@@ -2672,13 +2921,14 @@ export function EntrySheetView({
                       )
                     }
                     title="Visualize these members in Folio"
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--canvas)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--canvas)] px-2 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent)] hover:border-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <BarChart3 className="w-3 h-3" />
                     Folio
                   </button>
                 )}
-                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] cursor-pointer">
+
+                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] whitespace-nowrap cursor-pointer">
                   <input
                     type="checkbox"
                     checked={includeSubGroups}
@@ -2687,193 +2937,469 @@ export function EntrySheetView({
                   Sub-groups
                 </label>
               </div>,
-              groupMembers.length === 0 ? (
-                <p className="text-xs text-[var(--ink-muted)]">No active members at this point.</p>
-              ) : (
-                <div className="space-y-2.5">
-                  {groupMembers.length > 3 && (
-                    <SearchInput
-                      value={membersSearch}
-                      onChange={setMembersSearch}
-                      placeholder="Search members by name, kind, or role…"
-                      ariaLabel="Search group members"
-                      size="sm"
-                      surface="canvas"
-                      count={{ shown: filteredMemberItems.length, total: groupMembers.length }}
-                    />
-                  )}
-                  {memFilterExpanded && (
-                    <div className="rounded-lg border border-[var(--border)] bg-[var(--canvas)] p-2.5 grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
-                      {memFacets.kinds.length > 1 && (
-                        <select
-                          aria-label="Filter members by kind"
-                          value={effectiveMemFilter.kindId}
-                          onChange={(e) => patchSectionFilter(memKey, { kindId: e.target.value })}
-                          className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
-                        >
-                          <option value="">All kinds</option>
-                          {memFacets.kinds.map((k) => (
-                            <option key={k.id} value={k.id}>
-                              {k.plural}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      {memFacets.roles.length > 0 && (
-                        <select
-                          aria-label="Filter members by role"
-                          value={effectiveMemFilter.role}
-                          onChange={(e) => patchSectionFilter(memKey, { role: e.target.value })}
-                          className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
-                        >
-                          <option value="">All roles</option>
-                          {memFacets.roles.map((r) => (
-                            <option key={r} value={r}>
-                              {r}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      {memFacets.filterableFields.length > 0 && (
-                        <>
-                          <select
-                            aria-label="Filter members by custom field"
-                            value={effectiveMemFilter.fieldId}
-                            onChange={(e) =>
-                              patchSectionFilter(memKey, {
-                                fieldId: e.target.value,
-                                fieldValue: '',
-                              })
-                            }
-                            className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
-                          >
-                            <option value="">Any field…</option>
-                            {memFacets.filterableFields.map((f) => (
-                              <option key={f.id} value={f.id}>
-                                {f.label}
-                              </option>
-                            ))}
-                          </select>
-                          {selectedMemField && (
+              <div className="space-y-3">
+                {editingLadder && onUpdateEntryRoleHierarchy && (
+                  <RoleLadderEditor
+                    tiers={effectiveHierarchy.tiers}
+                    onChange={(nextTiers) => onUpdateEntryRoleHierarchy(snap.entry.id, nextTiers)}
+                    isCustomOverride={effectiveHierarchy.isCustomOverride}
+                    hasKindDefault={(snap.kind.defaultRoleHierarchy?.length ?? 0) > 0}
+                    onResetToDefault={() => onUpdateEntryRoleHierarchy(snap.entry.id, null)}
+                    suggestedRoles={groupedHierarchy.unrankedRoleNames}
+                    compact
+                  />
+                )}
+
+                {groupMembers.length === 0 ? (
+                  <p className="text-xs text-[var(--ink-muted)]">No active members at this point.</p>
+                ) : (
+                  <>
+                    {groupMembers.length >= 2 && (
+                      <StandardFilterBar
+                        search={membersSearch}
+                        onSearchChange={setMembersSearch}
+                        searchPlaceholder="Search members by name, kind, or role…"
+                        searchAriaLabel="Search group members"
+                        count={{ shown: filteredMemberItems.length, total: groupMembers.length }}
+                        activeFilterCount={memActiveSecondaryCount}
+                        filtersOpen={memFilterExpanded}
+                        onToggleFilters={() =>
+                          setSectionFilterOpen((prev) => ({ ...prev, [memKey]: !memFilterExpanded }))
+                        }
+                        onResetFilters={() => {
+                          setMembersSearch('');
+                          setSectionFilters((prev) => {
+                            const next = { ...prev };
+                            delete next[memKey];
+                            return next;
+                          });
+                        }}
+                        drawerContent={
+                          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2">
+                            {memFacets.kinds.length > 1 && (
+                              <select
+                                aria-label="Filter members by kind"
+                                value={effectiveMemFilter.kindId}
+                                onChange={(e) =>
+                                  patchSectionFilter(memKey, { kindId: e.target.value })
+                                }
+                                className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
+                              >
+                                <option value="">All kinds</option>
+                                {memFacets.kinds.map((k) => (
+                                  <option key={k.id} value={k.id}>
+                                    {k.plural}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {memFacets.roles.length > 0 && (
+                              <select
+                                aria-label="Filter members by role"
+                                value={effectiveMemFilter.role}
+                                onChange={(e) =>
+                                  patchSectionFilter(memKey, { role: e.target.value })
+                                }
+                                className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
+                              >
+                                <option value="">All roles</option>
+                                {memFacets.roles.map((r) => (
+                                  <option key={r} value={r}>
+                                    {r}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {memFacets.filterableFields.length > 0 && (
+                              <>
+                                <select
+                                  aria-label="Filter members by custom field"
+                                  value={effectiveMemFilter.fieldId}
+                                  onChange={(e) =>
+                                    patchSectionFilter(memKey, {
+                                      fieldId: e.target.value,
+                                      fieldValue: '',
+                                    })
+                                  }
+                                  className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
+                                >
+                                  <option value="">Any field…</option>
+                                  {memFacets.filterableFields.map((f) => (
+                                    <option key={f.id} value={f.id}>
+                                      {f.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                {selectedMemField && (
+                                  <select
+                                    aria-label={`Filter members by ${selectedMemField.label} value`}
+                                    value={effectiveMemFilter.fieldValue}
+                                    onChange={(e) =>
+                                      patchSectionFilter(memKey, { fieldValue: e.target.value })
+                                    }
+                                    className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
+                                  >
+                                    <option value="">Any value</option>
+                                    {selectedMemField.values.map((v) => (
+                                      <option key={v} value={v}>
+                                        {v}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </>
+                            )}
                             <select
-                              aria-label={`Filter members by ${selectedMemField.label} value`}
-                              value={effectiveMemFilter.fieldValue}
+                              aria-label="Filter members by status"
+                              value={effectiveMemFilter.status}
                               onChange={(e) =>
-                                patchSectionFilter(memKey, { fieldValue: e.target.value })
+                                patchSectionFilter(memKey, {
+                                  status: e.target.value as SheetConnectionFilterState['status'],
+                                })
                               }
                               className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
                             >
-                              <option value="">Any value</option>
-                              {selectedMemField.values.map((v) => (
-                                <option key={v} value={v}>
-                                  {v}
-                                </option>
-                              ))}
+                              <option value="all">All statuses</option>
+                              <option value="active">Active only</option>
+                              <option value="inactive">Inactive only</option>
                             </select>
-                          )}
-                        </>
-                      )}
-                      <select
-                        aria-label="Filter members by status"
-                        value={effectiveMemFilter.status}
-                        onChange={(e) =>
-                          patchSectionFilter(memKey, {
-                            status: e.target.value as SheetConnectionFilterState['status'],
-                          })
+                            <select
+                              aria-label="Sort members"
+                              value={effectiveMemFilter.sort}
+                              onChange={(e) =>
+                                patchSectionFilter(memKey, {
+                                  sort: e.target.value as SheetConnectionSort,
+                                })
+                              }
+                              className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)] sm:ml-auto"
+                            >
+                              <option value="az">Sort: A–Z</option>
+                              <option value="most_connected">Sort: Most connected</option>
+                              <option value="recent">Sort: Recently updated</option>
+                              <option value="first_joined">Sort: First seen</option>
+                              <option value="role">Sort: Role</option>
+                            </select>
+                          </div>
                         }
-                        className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)]"
-                      >
-                        <option value="all">All statuses</option>
-                        <option value="active">Active only</option>
-                        <option value="inactive">Inactive only</option>
-                      </select>
-                      <select
-                        aria-label="Sort members"
-                        value={effectiveMemFilter.sort}
-                        onChange={(e) =>
-                          patchSectionFilter(memKey, {
-                            sort: e.target.value as SheetConnectionSort,
-                          })
-                        }
-                        className="w-full sm:w-auto min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 sm:py-1 text-xs text-[var(--ink)] sm:ml-auto"
-                      >
-                        <option value="az">Sort: A–Z</option>
-                        <option value="most_connected">Sort: Most connected</option>
-                        <option value="recent">Sort: Recently updated</option>
-                        <option value="first_joined">Sort: First seen</option>
-                        <option value="role">Sort: Role</option>
-                      </select>
-                      {memFilterActive && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMembersSearch('');
-                            setSectionFilters((prev) => {
-                              const next = { ...prev };
-                              delete next[memKey];
-                              return next;
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          Reset
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {filteredMemberItems.length === 0 ? (
-                    <p className="text-xs text-[var(--ink-muted)] py-2">
-                      No members match your current filters.
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-[var(--border)]">
-                      {filteredMemberItems.map((item) => {
-                        const m = memByEntryId.get(item.otherId);
-                        const parent = m ? entriesById.get(m.directParentId) : undefined;
-                        const memSnap = sheetFilterCtx.snapshotsById.get(item.otherId);
-                        return (
-                          <button
-                            key={item.otherId}
-                            type="button"
-                            onClick={() => onPeekEntry(item.otherId)}
-                            className="w-full py-2 flex items-center justify-between gap-2 text-left hover:text-[var(--accent)] cursor-pointer"
+                      />
+                    )}
+
+                    {filteredMemberItems.length === 0 ? (
+                      <p className="text-xs text-[var(--ink-muted)] py-2">
+                        No members match your current filters.
+                      </p>
+                    ) : membersViewMode === 'chart' ? (
+                      <OrgHierarchyChart
+                        orgId={snap.entry.id}
+                        orgName={snap.entry.name}
+                        orgColor={snap.kind.color}
+                        tiers={effectiveHierarchy.tiers}
+                        members={hierarchyMembers}
+                        subGroups={includeSubGroups ? directSubGroups : []}
+                        onOpenEntry={onOpenEntry}
+                        onPeekEntry={onPeekEntry}
+                      />
+                    ) : membersViewMode === 'ladder' && effectiveHierarchy.tiers.length > 0 ? (
+                      <div className="space-y-2.5">
+                        {groupedHierarchy.groupedTiers.map((gt) => (
+                          <div
+                            key={gt.tierId}
+                            className="rounded-lg border border-[var(--border)] bg-[var(--canvas)] overflow-hidden"
                           >
-                            <div className="flex items-center gap-2 text-sm min-w-0">
-                              {item.otherKind && (
-                                <span
-                                  className="font-mono-code text-xs shrink-0"
-                                  style={{ color: item.otherKind.color }}
-                                >
-                                  {item.otherKind.sigil}
-                                </span>
-                              )}
-                              <span
-                                className={`font-medium truncate ${
-                                  memSnap?.statusInactive ? 'line-through opacity-70' : ''
-                                }`}
-                              >
-                                {item.otherName}
+                            <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-1.5 bg-[var(--surface-2)]/50">
+                              <span className="text-[11px] font-mono tabular-nums font-medium text-[var(--ink-muted)]">
+                                Tier {gt.tierIndex + 1}
+                                {gt.buckets.length > 1 ? ` · ${gt.buckets.length} peer roles` : ''}
                               </span>
-                              {item.role && (
-                                <span className="text-xs text-[var(--ink-muted)] truncate">
-                                  · {item.role}
+                              <span className="text-[11px] font-mono tabular-nums text-[var(--ink-muted)]">
+                                {gt.buckets.reduce((acc, b) => acc + b.members.length, 0)} members
+                              </span>
+                            </div>
+
+                            <div
+                              className={`grid grid-cols-1 ${
+                                gt.buckets.length >= 3
+                                  ? 'md:grid-cols-3'
+                                  : gt.buckets.length === 2
+                                    ? 'sm:grid-cols-2'
+                                    : ''
+                              } divide-y sm:divide-y-0 sm:divide-x divide-[var(--border)]`}
+                            >
+                              {gt.buckets.map((bucket) => (
+                                <div key={bucket.role} className="p-2.5 space-y-1.5 min-w-0">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-semibold text-[var(--ink)] truncate">
+                                      {bucket.role}
+                                    </span>
+                                    <span className="text-[11px] font-mono tabular-nums text-[var(--ink-muted)] shrink-0">
+                                      {bucket.members.length}
+                                    </span>
+                                  </div>
+
+                                  {bucket.members.length === 0 ? (
+                                    <p className="text-[11px] text-[var(--ink-muted)]">Vacant</p>
+                                  ) : (
+                                    <div className="space-y-1">
+                                      {bucket.members.map((member) => {
+                                        const memSnap = sheetFilterCtx.snapshotsById.get(
+                                          member.entryId,
+                                        );
+                                        const isAssigning = assigningMemberRoleId === member.entryId;
+                                        return (
+                                          <div
+                                            key={member.entryId}
+                                            className="flex items-center justify-between gap-1.5 rounded-md px-1.5 py-1 hover:bg-[var(--surface)] transition-colors"
+                                          >
+                                            <button
+                                              type="button"
+                                              onClick={() => onPeekEntry(member.entryId)}
+                                              className="flex items-center gap-1.5 min-w-0 text-left text-xs text-[var(--ink)] hover:text-[var(--accent)] cursor-pointer"
+                                            >
+                                              <span
+                                                className="font-mono-code shrink-0"
+                                                style={{ color: member.kindColor }}
+                                              >
+                                                {member.kindSigil}
+                                              </span>
+                                              <span
+                                                className={`font-medium truncate ${
+                                                  memSnap?.statusInactive
+                                                    ? 'line-through opacity-70'
+                                                    : ''
+                                                }`}
+                                              >
+                                                {member.name}
+                                              </span>
+                                              {member.viaGroupName && (
+                                                <span className="text-[10px] text-[var(--ink-muted)] truncate">
+                                                  via {member.viaGroupName}
+                                                </span>
+                                              )}
+                                            </button>
+
+                                            {quickFormula && hierarchyRel && knownRoles.length > 0 && (
+                                              isAssigning ? (
+                                                <select
+                                                  aria-label={`Assign role for ${member.name}`}
+                                                  autoFocus
+                                                  defaultValue={member.role ?? ''}
+                                                  onBlur={() => setAssigningMemberRoleId(null)}
+                                                  onChange={(e) =>
+                                                    handleAssignMemberRole(member, e.target.value)
+                                                  }
+                                                  className="rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)] max-w-[130px]"
+                                                >
+                                                  {knownRoles.map((kr) => (
+                                                    <option key={kr} value={kr}>
+                                                      {kr}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                              ) : (
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setAssigningMemberRoleId(member.entryId)
+                                                  }
+                                                  title={`Change ${member.name}'s role`}
+                                                  aria-label={`Change role for ${member.name}`}
+                                                  className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] shrink-0 cursor-pointer"
+                                                >
+                                                  <Edit3 className="w-3 h-3" />
+                                                </button>
+                                              )
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+
+                        {groupedHierarchy.unranked.length > 0 && (
+                          <div className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--canvas)] p-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-[var(--ink-muted)]">
+                                Other / Unranked ({groupedHierarchy.unranked.length})
+                              </span>
+                              {onUpdateEntryRoleHierarchy &&
+                                groupedHierarchy.unrankedRoleNames.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    {groupedHierarchy.unrankedRoleNames.map((ur) => (
+                                      <button
+                                        key={ur}
+                                        type="button"
+                                        onClick={() =>
+                                          onUpdateEntryRoleHierarchy(
+                                            snap.entry.id,
+                                            addRoleToHierarchy(effectiveHierarchy.tiers, ur),
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                                      >
+                                        <Plus className="w-2.5 h-2.5" />
+                                        Add “{ur}” to ladder
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                            </div>
+                            <div className="divide-y divide-[var(--border)]">
+                              {groupedHierarchy.unranked.map((member) => {
+                                const isAssigning = assigningMemberRoleId === member.entryId;
+                                return (
+                                  <div
+                                    key={member.entryId}
+                                    className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => onPeekEntry(member.entryId)}
+                                      className="flex items-center gap-1.5 min-w-0 text-left hover:text-[var(--accent)] cursor-pointer"
+                                    >
+                                      <span
+                                        className="font-mono-code shrink-0"
+                                        style={{ color: member.kindColor }}
+                                      >
+                                        {member.kindSigil}
+                                      </span>
+                                      <span className="font-medium truncate">{member.name}</span>
+                                      {member.role && (
+                                        <span className="text-[var(--ink-muted)] truncate">
+                                          · {member.role}
+                                        </span>
+                                      )}
+                                    </button>
+                                    {quickFormula && hierarchyRel && knownRoles.length > 0 && (
+                                      isAssigning ? (
+                                        <select
+                                          aria-label={`Assign ladder role for ${member.name}`}
+                                          autoFocus
+                                          defaultValue=""
+                                          onBlur={() => setAssigningMemberRoleId(null)}
+                                          onChange={(e) => {
+                                            if (e.target.value) {
+                                              handleAssignMemberRole(member, e.target.value);
+                                            }
+                                          }}
+                                          className="rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
+                                        >
+                                          <option value="">Pick role…</option>
+                                          {knownRoles.map((kr) => (
+                                            <option key={kr} value={kr}>
+                                              {kr}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => setAssigningMemberRoleId(member.entryId)}
+                                          className="text-[11px] text-[var(--accent)] hover:underline shrink-0 cursor-pointer"
+                                        >
+                                          Assign role
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {includeSubGroups && directSubGroups.length > 0 && (
+                          <div className="pt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
+                            <span>Sub-groups:</span>
+                            {directSubGroups.map((sg) => (
+                              <button
+                                key={sg.entryId}
+                                type="button"
+                                onClick={() => onOpenEntry(sg.entryId)}
+                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                              >
+                                <GitBranch className="w-3 h-3" style={{ color: sg.color }} />
+                                {sg.name}
+                                <span className="font-mono tabular-nums text-[10px] text-[var(--ink-muted)]">
+                                  ({sg.memberCount})
                                 </span>
-                              )}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {membersViewMode === 'ladder' &&
+                          effectiveHierarchy.tiers.length === 0 &&
+                          onUpdateEntryRoleHierarchy && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--ink-muted)]">
+                              <span>
+                                No role hierarchy ladder set for {snap.entry.name} yet.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setEditingLadder(true)}
+                                className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                                Build role ladder
+                              </button>
                             </div>
-                            <div className="flex items-center gap-2 shrink-0 text-xs text-[var(--ink-muted)]">
-                              {m && m.depth > 1 && parent && <span>via {parent.name}</span>}
-                              {memSnap?.status && (
-                                <span className="text-[11px]">{memSnap.status}</span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ),
+                          )}
+                        <div className="divide-y divide-[var(--border)]">
+                          {filteredMemberItems.map((item) => {
+                            const m = memByEntryId.get(item.otherId);
+                            const parent = m ? entriesById.get(m.directParentId) : undefined;
+                            const memSnap = sheetFilterCtx.snapshotsById.get(item.otherId);
+                            return (
+                              <button
+                                key={item.otherId}
+                                type="button"
+                                onClick={() => onPeekEntry(item.otherId)}
+                                className="w-full py-2 flex items-center justify-between gap-2 text-left hover:text-[var(--accent)] cursor-pointer"
+                              >
+                                <div className="flex items-center gap-2 text-sm min-w-0">
+                                  {item.otherKind && (
+                                    <span
+                                      className="font-mono-code text-xs shrink-0"
+                                      style={{ color: item.otherKind.color }}
+                                    >
+                                      {item.otherKind.sigil}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`font-medium truncate ${
+                                      memSnap?.statusInactive ? 'line-through opacity-70' : ''
+                                    }`}
+                                  >
+                                    {item.otherName}
+                                  </span>
+                                  {item.role && (
+                                    <span className="text-xs text-[var(--ink-muted)] truncate">
+                                      · {item.role}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 text-xs text-[var(--ink-muted)]">
+                                  {m && m.depth > 1 && parent && <span>via {parent.name}</span>}
+                                  {memSnap?.status && (
+                                    <span className="text-[11px]">{memSnap.status}</span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>,
             );
           }
 
@@ -3086,21 +3612,25 @@ export function EntrySheetView({
                                   Add
                                 </button>
                               )}
-                              {rsec.pastItems.length > 0 && secFilter.temporal === 'current' && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedRelHistory((prev) => ({
-                                      ...prev,
-                                      [rsec.key]: !prev[rsec.key],
-                                    }))
-                                  }
-                                  className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] cursor-pointer shrink-0"
-                                >
-                                  <History className="w-3 h-3" />
-                                  {histOpen ? 'Hide past' : `History (${rsec.pastItems.length})`}
-                                </button>
-                              )}
+                              {(rsec.stints.pastStints.length > 0 ||
+                                rsec.stints.chronologicalTimeline.length > rsec.items.length) &&
+                                secFilter.temporal === 'current' && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedRelHistory((prev) => ({
+                                        ...prev,
+                                        [rsec.key]: !prev[rsec.key],
+                                      }))
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] cursor-pointer shrink-0"
+                                  >
+                                    <History className="w-3 h-3" />
+                                    {histOpen
+                                      ? 'Hide history'
+                                      : `History (${rsec.stints.chronologicalTimeline.length})`}
+                                  </button>
+                                )}
                             </div>
                           </div>
 
@@ -3299,68 +3829,237 @@ export function EntrySheetView({
                             />
                           )}
 
+                          {/* Inline One-Click Switch Panel */}
+                          {switchingRel &&
+                            switchingRel.sectionKey === rsec.key &&
+                            quickFormula && (() => {
+                              const switchCandidates = entries
+                                .filter((e) => {
+                                  if (
+                                    e.deletedAt !== null ||
+                                    e.id === snap.entry.id ||
+                                    e.id === switchingRel.oldTargetId
+                                  ) {
+                                    return false;
+                                  }
+                                  if (
+                                    switchingRel.rel.allowedTargetKindIds.length > 0 &&
+                                    !switchingRel.rel.allowedTargetKindIds.includes(e.kindId)
+                                  ) {
+                                    return false;
+                                  }
+                                  return true;
+                                })
+                                .sort((a, b) => a.name.localeCompare(b.name));
+                              const selectedNew = switchNewTargetId
+                                ? entriesById.get(switchNewTargetId)
+                                : undefined;
+                              const selectedNewKind = selectedNew
+                                ? kindsById.get(selectedNew.kindId)
+                                : undefined;
+                              return (
+                                <div className="rounded-lg border border-[var(--accent)]/40 bg-[var(--canvas)] p-2.5 space-y-2 text-xs">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-medium text-[var(--ink)] truncate">
+                                      Switch from <span className="font-semibold">{switchingRel.oldTargetName}</span> to…
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSwitchingRel(null);
+                                        setSwitchNewTargetId('');
+                                        setSwitchNewRole('');
+                                      }}
+                                      aria-label="Cancel switch"
+                                      className="p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-col sm:flex-row gap-1.5">
+                                    <select
+                                      aria-label="New affiliation target"
+                                      value={switchNewTargetId}
+                                      onChange={(e) => setSwitchNewTargetId(e.target.value)}
+                                      className="flex-1 min-w-0 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--ink)]"
+                                    >
+                                      <option value="">Choose new target…</option>
+                                      {switchCandidates.map((cand) => {
+                                        const ck = kindsById.get(cand.kindId);
+                                        return (
+                                          <option key={cand.id} value={cand.id}>
+                                            {ck?.sigil ?? ''}
+                                            {cand.name}
+                                          </option>
+                                        );
+                                      })}
+                                    </select>
+                                    <input
+                                      type="text"
+                                      value={switchNewRole}
+                                      onChange={(e) => setSwitchNewRole(e.target.value)}
+                                      placeholder={rsec.rel.roleLabel || 'Role (optional)'}
+                                      aria-label="New role for switch"
+                                      className="sm:w-32 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={!selectedNew}
+                                      onClick={() => {
+                                        if (!selectedNew) return;
+                                        const script = buildSwitchAffiliationFormula({
+                                          story,
+                                          subjectRef: formatReference(
+                                            snap.kind.sigil,
+                                            snap.entry.name,
+                                          ),
+                                          oldTargetRef: formatReference(
+                                            switchingRel.oldTargetSigil,
+                                            switchingRel.oldTargetName,
+                                          ),
+                                          newTargetRef: formatReference(
+                                            selectedNewKind?.sigil ?? '',
+                                            selectedNew.name,
+                                          ),
+                                          relationType: switchingRel.rel,
+                                          newRole: switchNewRole,
+                                        });
+                                        quickFormula(script, latestCh);
+                                        setSwitchingRel(null);
+                                        setSwitchNewTargetId('');
+                                        setSwitchNewRole('');
+                                      }}
+                                      className="inline-flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      <ArrowLeftRight className="w-3 h-3" />
+                                      Switch at {formatUnitLabel(story.vocabulary.unitShort, latestCh)}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+
                           {displayedItems.length > 0 ? (
                             <div className="divide-y divide-[var(--border)]">
                               {displayedItems.map((item) => {
                                 const targetSnap = sheetFilterCtx.snapshotsById.get(item.otherId);
+                                const activeStint = !item.isPast
+                                  ? rsec.stints.activeStints.find((s) => s.otherId === item.otherId)
+                                  : undefined;
+                                const roleProgression =
+                                  activeStint && activeStint.roleSteps.length > 1
+                                    ? activeStint.roleSteps.map((rs) => rs.role).join(' → ')
+                                    : item.role;
+                                const effectiveStart = activeStint ? activeStint.start : item.start;
+
                                 return (
                                   <div
                                     key={`${item.otherId}_${item.start}_${item.role ?? ''}_${item.isPast ? 'p' : 'c'}`}
-                                    className={`py-2 flex items-center justify-between gap-2 ${
+                                    className={`py-2 flex items-start justify-between gap-2 ${
                                       item.certainty === 'suspected' ? 'italic' : ''
                                     } ${item.isPast ? 'opacity-75' : ''}`}
                                   >
                                     <button
                                       type="button"
                                       onClick={() => onPeekEntry(item.otherId)}
-                                      className="min-w-0 flex-1 text-left hover:text-[var(--accent)] cursor-pointer"
+                                      className="min-w-0 flex-1 text-left hover:text-[var(--accent)] cursor-pointer space-y-0.5"
                                     >
-                                      <span
-                                        className={`text-sm font-medium ${
-                                          targetSnap?.statusInactive ? 'line-through opacity-75' : ''
-                                        }`}
-                                      >
+                                      <div className="flex flex-wrap items-baseline gap-x-1.5">
                                         <span
-                                          className="font-mono-code mr-0.5"
-                                          style={{ color: item.otherKind?.color }}
+                                          className={`text-sm font-medium ${
+                                            targetSnap?.statusInactive
+                                              ? 'line-through opacity-75'
+                                              : ''
+                                          }`}
                                         >
-                                          {item.otherKind?.sigil}
+                                          <span
+                                            className="font-mono-code mr-0.5"
+                                            style={{ color: item.otherKind?.color }}
+                                          >
+                                            {item.otherKind?.sigil}
+                                          </span>
+                                          {item.otherName}
                                         </span>
-                                        {item.otherName}
-                                      </span>
-                                      {item.role && (
-                                        <span className="text-xs font-medium text-[var(--ink)] ml-1.5">
-                                          · {item.role}
-                                        </span>
-                                      )}
-                                      {item.isPast && (
-                                        <span className="text-[11px] text-[var(--ink-muted)] ml-1.5">
-                                          (past)
-                                        </span>
-                                      )}
-                                      {item.certainty === 'suspected' && (
-                                        <span className="text-xs text-amber-700 dark:text-amber-400 ml-1.5">
-                                          (theory)
-                                        </span>
+                                        {roleProgression && (
+                                          <span className="text-xs font-medium text-[var(--ink-muted)]">
+                                            · {roleProgression}
+                                          </span>
+                                        )}
+                                        {item.isPast && (
+                                          <span className="text-[11px] text-[var(--ink-muted)]">
+                                            (past)
+                                          </span>
+                                        )}
+                                        {item.certainty === 'suspected' && (
+                                          <span className="text-xs text-amber-700 dark:text-amber-400">
+                                            (theory)
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      {(activeStint?.isRejoin ||
+                                        (activeStint &&
+                                          activeStint.concurrentWithNames.length > 0)) && (
+                                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--ink-muted)]">
+                                          {activeStint.isRejoin && (
+                                            <span className="font-medium text-[var(--accent)]">
+                                              {formatOrdinalStint(activeStint.stintNumber)} · Rejoined{' '}
+                                              {formatUnitLabel(
+                                                story.vocabulary.unitShort,
+                                                activeStint.start,
+                                              )}
+                                            </span>
+                                          )}
+                                          {activeStint.concurrentWithNames.length > 0 && (
+                                            <span className="truncate">
+                                              Also in {activeStint.concurrentWithNames.slice(0, 2).join(', ')}
+                                            </span>
+                                          )}
+                                        </div>
                                       )}
                                     </button>
 
-                                    <div className="flex items-center gap-1.5 shrink-0">
+                                    <div className="flex items-center gap-1 shrink-0 pt-0.5">
                                       <span className="text-xs font-mono-code tabular-nums whitespace-nowrap text-[var(--ink-muted)]">
                                         {formatChapterSpan(
                                           story.vocabulary.unitShort,
-                                          item.start,
+                                          effectiveStart,
                                           item.end,
                                           story.viewChapter,
                                         )}
                                       </span>
+                                      {!item.isPast && rsec.direction === 'out' && quickFormula && (
+                                        <button
+                                          type="button"
+                                          title={`Switch from ${item.otherName} to another target`}
+                                          aria-label={`Switch from ${item.otherName}`}
+                                          onClick={() => {
+                                            setSwitchingRel({
+                                              sectionKey: rsec.key,
+                                              oldTargetId: item.otherId,
+                                              oldTargetName: item.otherName,
+                                              oldTargetSigil: item.otherKind?.sigil ?? '',
+                                              rel: rsec.rel,
+                                            });
+                                            setSwitchNewTargetId('');
+                                            setSwitchNewRole('');
+                                          }}
+                                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--surface-subtle)] whitespace-nowrap cursor-pointer"
+                                        >
+                                          <ArrowLeftRight className="w-3 h-3" />
+                                          <span className="hidden sm:inline">Switch</span>
+                                        </button>
+                                      )}
                                       {!item.isPast && rsec.direction === 'out' && onUpdateLinkRole && (
                                         <button
                                           type="button"
                                           title={`Update ${rsec.rel.roleLabel || 'role/level'} on this link`}
                                           aria-label={`Update ${item.otherName} link`}
                                           onClick={() => {
-                                            const srcRef = formatReference(snap.kind.sigil, snap.entry.name);
+                                            const srcRef = formatReference(
+                                              snap.kind.sigil,
+                                              snap.entry.name,
+                                            );
                                             const tgtRef = formatReference(
                                               item.otherKind?.sigil ?? '',
                                               item.otherName,
@@ -3389,35 +4088,76 @@ export function EntrySheetView({
                             </p>
                           )}
 
-                          {histOpen && secFilter.temporal === 'current' && rsec.pastItems.length > 0 && (
-                            <div className="pt-2 border-t border-dashed border-[var(--border)] space-y-1">
-                              <div className="text-[11px] font-medium text-[var(--ink-muted)]">
-                                Earlier history
+                          {histOpen &&
+                            secFilter.temporal === 'current' &&
+                            rsec.stints.chronologicalTimeline.length > 0 && (
+                              <div className="pt-2.5 border-t border-dashed border-[var(--border)] space-y-1.5">
+                                <div className="flex items-center justify-between text-[11px] font-medium text-[var(--ink-muted)]">
+                                  <span>Full tenure timeline</span>
+                                  <span className="font-mono tabular-nums">
+                                    {rsec.stints.chronologicalTimeline.length} stints
+                                  </span>
+                                </div>
+                                <div className="space-y-1">
+                                  {(historySortDirection === 'desc'
+                                    ? rsec.stints.chronologicalTimeline.slice().reverse()
+                                    : rsec.stints.chronologicalTimeline
+                                  ).map((stint) => {
+                                    const roleTrail =
+                                      stint.roleSteps.length > 0
+                                        ? stint.roleSteps.map((rs) => rs.role).join(' → ')
+                                        : stint.currentRole;
+                                    return (
+                                      <button
+                                        key={stint.id}
+                                        type="button"
+                                        onClick={() => onPeekEntry(stint.otherId)}
+                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer space-y-0.5"
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="truncate font-medium text-[var(--ink)]">
+                                            <span
+                                              className="font-mono-code mr-0.5"
+                                              style={{ color: stint.otherKind?.color }}
+                                            >
+                                              {stint.otherKind?.sigil}
+                                            </span>
+                                            {stint.otherName}
+                                            {stint.totalStintsWithTarget > 1 && (
+                                              <span className="ml-1.5 text-[11px] font-normal text-[var(--accent)]">
+                                                · {formatOrdinalStint(stint.stintNumber)}
+                                                {stint.isRejoin ? ' · Rejoined' : ''}
+                                              </span>
+                                            )}
+                                            {stint.isActive && (
+                                              <span className="ml-1.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                                · Current
+                                              </span>
+                                            )}
+                                          </span>
+                                          <span className="font-mono-code tabular-nums text-[11px] text-[var(--ink-muted)] shrink-0">
+                                            {formatChapterSpan(
+                                              story.vocabulary.unitShort,
+                                              stint.start,
+                                              stint.end,
+                                              story.viewChapter,
+                                            )}
+                                          </span>
+                                        </div>
+                                        {(roleTrail || stint.switchedToName) && (
+                                          <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--ink-muted)]">
+                                            {roleTrail && <span>{roleTrail}</span>}
+                                            {stint.switchedToName && (
+                                              <span>→ Switched to {stint.switchedToName}</span>
+                                            )}
+                                          </div>
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                               </div>
-                              {rsec.pastItems.map((p, pidx) => (
-                                <button
-                                  key={`${p.otherId}_${p.start}_${p.end}_${pidx}`}
-                                  type="button"
-                                  onClick={() => onPeekEntry(p.otherId)}
-                                  className="w-full py-1 flex items-center justify-between gap-2 text-left text-xs text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
-                                >
-                                  <span className="truncate">
-                                    {p.otherKind?.sigil}
-                                    {p.otherName}
-                                    {p.role ? ` · ${p.role}` : ''}
-                                  </span>
-                                  <span className="font-mono-code tabular-nums shrink-0">
-                                    {formatChapterSpan(
-                                      story.vocabulary.unitShort,
-                                      p.start,
-                                      p.end,
-                                      story.viewChapter,
-                                    )}
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
+                            )}
                         </section>
                       );
                     })}
@@ -3490,7 +4230,7 @@ export function EntrySheetView({
           if (sec.type === 'events') {
             if (relatedEvents.length === 0) return null;
             const eq = normalizeName(eventsSearch);
-            const filteredEvents = eq
+            const filteredEvents = (eq
               ? relatedEvents.filter((ev) => {
                   const locName = ev.atId ? entriesById.get(ev.atId)?.name ?? '' : '';
                   return (
@@ -3500,7 +4240,12 @@ export function EntrySheetView({
                     String(ev.chapter).includes(eq)
                   );
                 })
-              : relatedEvents;
+              : relatedEvents
+            )
+              .slice()
+              .sort((a, b) =>
+                historySortDirection === 'desc' ? b.chapter - a.chapter : a.chapter - b.chapter,
+              );
             return renderCard(
               sec.id,
               sec.title || `Events (${relatedEvents.length})`,
@@ -3520,9 +4265,13 @@ export function EntrySheetView({
               filteredEvents.length === 0 ? (
                 <p className="text-xs text-[var(--ink-muted)]">No events match “{eventsSearch}”.</p>
               ) : (
-                <div className="divide-y divide-[var(--border)]">
+                <div className="divide-y divide-[var(--border)]" data-testid="entry-events-list">
                   {filteredEvents.map((ev) => (
-                    <div key={ev.opId} className="py-2 flex items-baseline justify-between gap-3">
+                    <div
+                      key={ev.opId}
+                      data-entry-event-ch={ev.chapter}
+                      className="py-2 flex items-baseline justify-between gap-3"
+                    >
                       <div className="min-w-0">
                         <button
                           type="button"
@@ -3564,11 +4313,16 @@ export function EntrySheetView({
           if (sec.type === 'quotes') {
             if (snap.quotes.length === 0) return null;
             const qq = normalizeName(quotesSearch);
-            const filteredQuotes = qq
+            const filteredQuotes = (qq
               ? snap.quotes.filter(
                   (q) => normalizeName(q.text).includes(qq) || String(q.chapter).includes(qq),
                 )
-              : snap.quotes;
+              : snap.quotes
+            )
+              .slice()
+              .sort((a, b) =>
+                historySortDirection === 'desc' ? b.chapter - a.chapter : a.chapter - b.chapter,
+              );
             return renderCard(
               sec.id,
               sec.title || `Quotes (${snap.quotes.length})`,
@@ -3651,16 +4405,26 @@ export function EntrySheetView({
             const totalNotesCount = snap.logNotes.length + entryNotes.length;
             if (totalNotesCount === 0) return null;
             const nq = normalizeName(notesSearch);
-            const filteredLogNotes = nq
+            const filteredLogNotes = (nq
               ? snap.logNotes.filter(
                   (n) => normalizeName(n.text).includes(nq) || String(n.chapter).includes(nq),
                 )
-              : snap.logNotes;
-            const filteredEntryNotes = nq
+              : snap.logNotes
+            )
+              .slice()
+              .sort((a, b) =>
+                historySortDirection === 'desc' ? b.chapter - a.chapter : a.chapter - b.chapter,
+              );
+            const filteredEntryNotes = (nq
               ? entryNotes.filter(
                   (n) => normalizeName(n.text).includes(nq) || String(n.chapter).includes(nq),
                 )
-              : entryNotes;
+              : entryNotes
+            )
+              .slice()
+              .sort((a, b) =>
+                historySortDirection === 'desc' ? b.chapter - a.chapter : a.chapter - b.chapter,
+              );
             return renderCard(
               sec.id,
               sec.title || `Notes (${totalNotesCount})`,
@@ -3749,7 +4513,10 @@ export function EntrySheetView({
                 {onSavePortrait ? 'Add / Edit' : `Add at ${formatUnitLabel(story.vocabulary.unitShort, story.readingChapter)}`}
               </button>,
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                {entryMedia.map((m) => {
+                {(historySortDirection === 'desc'
+                  ? entryMedia.slice().reverse()
+                  : entryMedia
+                ).map((m) => {
                   const isActive = m.id === snap.pictureId;
                   return (
                     <figure key={m.id} className="space-y-1">
@@ -3797,9 +4564,28 @@ export function EntrySheetView({
               sec.id,
               sec.title ? `${sec.title} (${entryLogs.length})` : `History Log (${entryLogs.length})`,
               sec.collapsed,
-              <span className="text-xs text-[var(--ink-muted)]">
-                Up to {formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)}
-              </span>,
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={toggleHistorySortDirection}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--canvas)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--accent)] whitespace-nowrap cursor-pointer"
+                >
+                  {historySortDirection === 'desc' ? (
+                    <>
+                      <ArrowDownWideNarrow className="w-3 h-3 text-[var(--accent)]" />
+                      Newest first
+                    </>
+                  ) : (
+                    <>
+                      <ArrowUpNarrowWide className="w-3 h-3 text-[var(--ink-muted)]" />
+                      Oldest first
+                    </>
+                  )}
+                </button>
+                <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                  Up to {formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)}
+                </span>
+              </div>,
               <LogStreamList
                 db={db}
                 story={story}
@@ -3808,7 +4594,7 @@ export function EntrySheetView({
                 ops={entryRawOps}
                 currentEntryId={snap.entry.id}
                 includeRolledUpIdentity={includeRolledUpIdentity}
-                defaultSort="chapter_asc"
+                defaultSort={historySortDirection === 'desc' ? 'chapter_desc' : 'chapter_asc'}
                 initialPageSize={50}
                 emptyMessage={`No log lines recorded for ${snap.entry.name} up to ${formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)}.`}
                 onOpenEntry={onOpenEntry}

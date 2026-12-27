@@ -65,6 +65,22 @@ export function getEffectiveWorkspaceSettings(story: Story): StoryWorkspaceSetti
 }
 
 /**
+ * Determines whether Mindmap should include entries whose firstSeen > viewChapter.
+ * - 'hide': always hides undiscovered entries (strict debut gate)
+ * - 'dim': includes undiscovered entries so the canvas can ghost them at 28% opacity
+ * - 'off': respects the global `showFutureEntries` preference (defaults to false,
+ *   so scrubbing to Chapter 0 never leaks future entries from later chapters).
+ */
+export function shouldShowFutureNodesOnMindmap(
+  fogMode: StoryWorkspaceSettings['fogOfWarMode'],
+  showFutureEntries: boolean,
+): boolean {
+  if (fogMode === 'hide') return false;
+  if (fogMode === 'dim') return true;
+  return Boolean(showFutureEntries);
+}
+
+/**
  * Returns the hard chapter ceiling enforced when Spoiler Lock is enabled,
  * or the story's natural max chapter when unlocked.
  */

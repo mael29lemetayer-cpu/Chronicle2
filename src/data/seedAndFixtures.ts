@@ -21,7 +21,21 @@ import {
   LOTM_BOOK1_TEMPLATE,
   buildLotmBook1Maps,
 } from './lotmBook1Complete';
+import {
+  GOLDEN_KAMUY_SCRIPT,
+  GOLDEN_KAMUY_TEMPLATE,
+  buildGoldenKamuyMaps,
+  buildGoldenKamuyMediaAndLogs,
+  buildGoldenKamuyWorkspaceExtras,
+} from './goldenKamuyStory';
 import { applySeedStoryAppearances } from '../utils/storyAppearanceSeeder';
+import { DEFAULT_WORKSPACE_SETTINGS } from '../utils/temporalAnalytics';
+import {
+  ASHEN_COAST_SEED_ORIGIN,
+  CANONICAL_SEED_STORY_IDS,
+  isSeedStorySuppressed,
+  LOTM_VOL1_SEED_ORIGIN,
+} from '../utils/storySyncEngine';
 import {
   createBootstrapDatabase,
   createStoryFromTemplate,
@@ -29,6 +43,7 @@ import {
   exportStoryMarkdown,
   extractTemplateFromStory,
   generateScaleFixture,
+  GOLDEN_KAMUY_SEED_ORIGIN,
   LOTM_BOOK1_SEED_ORIGIN,
   MAGUS_SEED_ORIGIN,
 } from './storyFactory';
@@ -101,7 +116,9 @@ export function createInitialDatabase(): ChronicleDatabase {
     emoji: '🎭',
     color: '#4F46E5',
     totalChapters: 213,
+    fixedStoryId: CANONICAL_SEED_STORY_IDS.lotmVol1,
   });
+  showcase.story.templateOrigin = LOTM_VOL1_SEED_ORIGIN;
   showcase.story.readingChapter = 213;
   showcase.story.viewChapter = 213;
 
@@ -110,7 +127,9 @@ export function createInitialDatabase(): ChronicleDatabase {
     emoji: '⚔️',
     color: '#0D9488',
     totalChapters: 12,
+    fixedStoryId: CANONICAL_SEED_STORY_IDS.ashenCoast,
   });
+  tabletop.story.templateOrigin = ASHEN_COAST_SEED_ORIGIN;
   tabletop.story.readingChapter = 4;
   tabletop.story.viewChapter = 4;
 
@@ -194,6 +213,7 @@ export function createInitialDatabase(): ChronicleDatabase {
 
   db = seedMagusOfTheLibraryIntoDb(db);
   db = seedLotmBook1CompleteIntoDb(db);
+  db = seedGoldenKamuyIntoDb(db);
   db = applySeedStoryAppearances(db);
 
   return db;
@@ -204,7 +224,7 @@ export function createInitialDatabase(): ChronicleDatabase {
  * Autonomous Regions, 86th Class trainees, and 2 linked Atlas Maps) into a DB if not already present.
  */
 export function seedMagusOfTheLibraryIntoDb(db: ChronicleDatabase): ChronicleDatabase {
-  if (db.stories.some((s) => s.templateOrigin === MAGUS_OF_THE_LIBRARY_TEMPLATE.name)) {
+  if (isSeedStorySuppressed(db, MAGUS_SEED_ORIGIN)) {
     return db;
   }
 
@@ -213,6 +233,7 @@ export function seedMagusOfTheLibraryIntoDb(db: ChronicleDatabase): ChronicleDat
     emoji: '📚',
     color: '#B45309',
     totalChapters: 45,
+    fixedStoryId: CANONICAL_SEED_STORY_IDS.magus,
   });
   magus.story.readingChapter = 45;
   magus.story.viewChapter = 45;
@@ -247,7 +268,7 @@ export function seedMagusOfTheLibraryIntoDb(db: ChronicleDatabase): ChronicleDat
  * into a DB if not already present. Zero Book 2 (Circle of Inevitability) content.
  */
 export function seedLotmBook1CompleteIntoDb(db: ChronicleDatabase): ChronicleDatabase {
-  if (db.stories.some((s) => s.templateOrigin === LOTM_BOOK1_TEMPLATE.name)) {
+  if (isSeedStorySuppressed(db, LOTM_BOOK1_SEED_ORIGIN)) {
     return db;
   }
 
@@ -256,6 +277,7 @@ export function seedLotmBook1CompleteIntoDb(db: ChronicleDatabase): ChronicleDat
     emoji: '🃏',
     color: '#4338CA',
     totalChapters: 1394,
+    fixedStoryId: CANONICAL_SEED_STORY_IDS.lotmBook1,
   });
   lotm.story.readingChapter = 1394;
   lotm.story.viewChapter = 1394;
@@ -309,6 +331,118 @@ export function seedLotmBook1CompleteIntoDb(db: ChronicleDatabase): ChronicleDat
   return nextDb;
 }
 
+/**
+ * Adds the complete "Golden Kamuy" (Ch 1–314) showcase story exercising every Chronicle feature:
+ * 8 Kinds, 15 Relations, 12 Arcs, 3 linked Atlas maps, generated Meiji portraits + woodblock
+ * emblems + Story Cover Banner, 2 Folio Boards, Capture Presets, Saved Console Queries, and Notes.
+ */
+export function seedGoldenKamuyIntoDb(db: ChronicleDatabase): ChronicleDatabase {
+  if (isSeedStorySuppressed(db, GOLDEN_KAMUY_SEED_ORIGIN)) {
+    return db;
+  }
+
+  const gk = createStoryFromTemplate(GOLDEN_KAMUY_TEMPLATE, {
+    name: 'Golden Kamuy',
+    emoji: '🐺',
+    color: '#B45309',
+    totalChapters: 314,
+    fixedStoryId: CANONICAL_SEED_STORY_IDS.goldenKamuy,
+  });
+  gk.story.readingChapter = 314;
+  gk.story.viewChapter = 314;
+
+  let nextDb: ChronicleDatabase = {
+    ...db,
+    stories: [...db.stories, gk.story],
+    kinds: [...db.kinds, ...gk.kinds],
+    relationTypes: [...db.relationTypes, ...gk.relationTypes],
+    userTemplates: db.userTemplates.some((t) => t.id === GOLDEN_KAMUY_TEMPLATE.id)
+      ? db.userTemplates
+      : [...db.userTemplates, GOLDEN_KAMUY_TEMPLATE],
+  };
+
+  nextDb = runFormulaScript(nextDb, gk.story.id, GOLDEN_KAMUY_SCRIPT, 1, 'text', {
+    autoAcknowledgeRelations: true,
+  }).db;
+
+  // Pin the 4 flagship leads and seed custom per-organization role hierarchies
+  const pinnedNames = new Set([
+    normalizeName('Sugimoto Saichi'),
+    normalizeName('Asirpa'),
+    normalizeName('Tsurumi Tokushirou'),
+    normalizeName('Hijikata Toshizou'),
+  ]);
+  const customOrgHierarchies: Record<string, import('../types/chronicle').RoleHierarchyTier[]> = {
+    [normalizeName('7th Division')]: [
+      { id: 'gk_7th_t1', label: 'High Command', roles: ['Leader', 'Commander'] },
+      { id: 'gk_7th_t2', label: 'Officers & NCOs', roles: ['Officer', 'Sergeant', 'Lieutenant'] },
+      { id: 'gk_7th_t3', label: 'Assault & Snipers', roles: ['Vanguard', 'Sniper'] },
+      { id: 'gk_7th_t4', label: 'Intelligence', roles: ['Scout', 'Informant'] },
+    ],
+    [normalizeName('Sugimoto Party')]: [
+      { id: 'gk_sug_t1', label: 'Co-Leads', roles: ['Leader', 'Guide'] },
+      { id: 'gk_sug_t2', label: 'Frontline & Tracking', roles: ['Vanguard', 'Tracker'] },
+      { id: 'gk_sug_t3', label: 'Recon & Support', roles: ['Scout', 'Sniper'] },
+    ],
+  };
+  const updatedEntries = nextDb.entries.map((entry) => {
+    if (entry.storyId !== gk.story.id) return entry;
+    const norm = normalizeName(entry.name);
+    const customLadder = customOrgHierarchies[norm];
+    const shouldPin = pinnedNames.has(norm);
+    if (!shouldPin && !customLadder) return entry;
+    return {
+      ...entry,
+      ...(shouldPin ? { pinned: true } : {}),
+      ...(customLadder ? { roleHierarchy: customLadder } : {}),
+    };
+  });
+
+  const storyLogs = nextDb.logs.filter((l) => l.storyId === gk.story.id);
+  const maxSeq = storyLogs.reduce((acc, l) => Math.max(acc, l.seq), 0);
+
+  const maps = buildGoldenKamuyMaps(gk.story.id, updatedEntries);
+  const { media: gkMedia, logs: pictureLogs, storyCoverMediaId } = buildGoldenKamuyMediaAndLogs(
+    gk.story.id,
+    updatedEntries,
+    gk.kinds,
+    maxSeq,
+  );
+  const extras = buildGoldenKamuyWorkspaceExtras(
+    gk.story.id,
+    gk.kinds,
+    gk.relationTypes,
+    updatedEntries,
+  );
+
+  const updatedStories = nextDb.stories.map((s) =>
+    s.id === gk.story.id
+      ? {
+          ...s,
+          folioFolders: extras.folioFolders,
+          folioBoards: extras.folioBoards,
+          capturePresets: extras.capturePresets,
+          savedConsoleQueries: extras.savedConsoleQueries,
+          workspaceSettings: {
+            ...DEFAULT_WORKSPACE_SETTINGS,
+            ...(s.workspaceSettings ?? {}),
+            storyCoverMediaId,
+          },
+        }
+      : s,
+  );
+
+  return {
+    ...nextDb,
+    stories: updatedStories,
+    entries: updatedEntries,
+    logs: [...nextDb.logs, ...pictureLogs],
+    media: [...nextDb.media, ...gkMedia],
+    storyMaps: [...(nextDb.storyMaps ?? []), ...maps],
+    notes: [...nextDb.notes, ...extras.notes],
+  };
+}
+
 export {
   BUILTIN_TEMPLATES,
   createBootstrapDatabase,
@@ -317,6 +451,9 @@ export {
   exportStoryMarkdown,
   extractTemplateFromStory,
   generateScaleFixture,
+  GOLDEN_KAMUY_SCRIPT,
+  GOLDEN_KAMUY_SEED_ORIGIN,
+  GOLDEN_KAMUY_TEMPLATE,
   LOTM_BOOK1_SCRIPT,
   LOTM_BOOK1_SEED_ORIGIN,
   LOTM_BOOK1_TEMPLATE,

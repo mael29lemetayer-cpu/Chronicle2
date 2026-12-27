@@ -14,6 +14,7 @@ import type {
   StoryMap,
   StoryTemplate,
 } from '../types/chronicle';
+import { reconcileDatabasesForSync } from './storySyncEngine';
 
 export type CloudChunkBucket = 'entries' | 'logs' | 'notes';
 
@@ -342,8 +343,9 @@ export function reassembleDatabaseFromCloud(
   cloudStories: CloudPulledStoryDoc[],
   chunksByStoryId: Map<string, CloudPulledChunkDoc[]>,
 ): ChronicleDatabase {
-  const activeCloudStories = cloudStories.filter((cs) => !cs.deleted && cs.story);
-  if (activeCloudStories.length === 0) {
+  const validCloudStories = cloudStories.filter((cs) => Boolean(cs.story));
+  const hasAnyActive = validCloudStories.some((cs) => !cs.deleted && cs.story.deletedAt === null);
+  if (validCloudStories.length === 0 || !hasAnyActive) {
     return localDb;
   }
 
@@ -371,8 +373,11 @@ export function reassembleDatabaseFromCloud(
   const storyMaps: StoryMap[] = [];
   const layouts: LayoutPosition[] = [];
 
-  for (const cs of activeCloudStories) {
-    stories.push(cs.story);
+  for (const cs of validCloudStories) {
+    const normalizedStory: Story = cs.deleted && cs.story.deletedAt === null
+      ? { ...cs.story, deletedAt: Date.now() }
+      : cs.story;
+    stories.push(normalizedStory);
     if (Array.isArray(cs.kinds)) kinds.push(...cs.kinds);
     if (Array.isArray(cs.relationTypes)) relationTypes.push(...cs.relationTypes);
     if (Array.isArray(cs.layouts)) layouts.push(...cs.layouts);
@@ -446,21 +451,9 @@ export function reassembleDatabaseFromCloud(
   };
 }
 
-function mergeUniqueById<T extends { id: string }>(primary: T[], secondary: T[]): T[] {
-  const seen = new Set(primary.map((item) => item.id));
-  const out = [...primary];
-  for (const item of secondary) {
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      out.push(item);
-    }
-  }
-  return out;
-}
-
 /**
- * Merges a pulled cloud library with unique local stories & presets so users who created
- * stories on two devices before signing in never lose work from either device.
+ * Merges a pulled cloud library with local stories using the unified sync engine
+ * (deduplicating showcase & cloned stories, preserving 30-day binned stories, and honoring tombstones).
  */
 export function mergeLocalAndCloudDatabases(
   localDb: ChronicleDatabase,
@@ -475,51 +468,5 @@ export function mergeLocalAndCloudDatabases(
     cloudStories,
     chunksByStoryId,
   );
-  const cloudStoryIds = new Set(cloudDb.stories.map((s) => s.id));
-  const uniqueLocalStories = localDb.stories.filter(
-    (s) => s.deletedAt === null && !cloudStoryIds.has(s.id) && !seededStoryIds.has(s.id),
-  );
-  if (uniqueLocalStories.length === 0) {
-    return {
-      ...cloudDb,
-      userTemplates: mergeUniqueById(cloudDb.userTemplates ?? [], localDb.userTemplates ?? []),
-      userKindPresets: mergeUniqueById(
-        cloudDb.userKindPresets ?? [],
-        localDb.userKindPresets ?? [],
-      ),
-      userRelationPresets: mergeUniqueById(
-        cloudDb.userRelationPresets ?? [],
-        localDb.userRelationPresets ?? [],
-      ),
-    };
-  }
-
-  const uniqueIds = new Set(uniqueLocalStories.map((s) => s.id));
-  return {
-    ...cloudDb,
-    stories: [...cloudDb.stories, ...uniqueLocalStories],
-    kinds: [...cloudDb.kinds, ...localDb.kinds.filter((k) => uniqueIds.has(k.storyId))],
-    relationTypes: [
-      ...cloudDb.relationTypes,
-      ...localDb.relationTypes.filter((r) => uniqueIds.has(r.storyId)),
-    ],
-    entries: [...cloudDb.entries, ...localDb.entries.filter((e) => uniqueIds.has(e.storyId))],
-    logs: [...cloudDb.logs, ...localDb.logs.filter((l) => uniqueIds.has(l.storyId))],
-    notes: [...cloudDb.notes, ...localDb.notes.filter((n) => uniqueIds.has(n.storyId))],
-    media: [...cloudDb.media, ...localDb.media.filter((m) => uniqueIds.has(m.storyId))],
-    storyMaps: [
-      ...(cloudDb.storyMaps ?? []),
-      ...(localDb.storyMaps ?? []).filter((sm) => uniqueIds.has(sm.storyId)),
-    ],
-    layouts: [...cloudDb.layouts, ...localDb.layouts.filter((l) => uniqueIds.has(l.storyId))],
-    userTemplates: mergeUniqueById(cloudDb.userTemplates ?? [], localDb.userTemplates ?? []),
-    userKindPresets: mergeUniqueById(
-      cloudDb.userKindPresets ?? [],
-      localDb.userKindPresets ?? [],
-    ),
-    userRelationPresets: mergeUniqueById(
-      cloudDb.userRelationPresets ?? [],
-      localDb.userRelationPresets ?? [],
-    ),
-  };
+  return reconcileDatabasesForSync(localDb, cloudDb, { seededStoryIds });
 }

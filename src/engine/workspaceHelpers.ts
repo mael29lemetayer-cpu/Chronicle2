@@ -230,16 +230,20 @@ export function packLaneEvents(
   axisMin: number,
   axisMax: number,
   trackWidthPx: number,
+  direction: 'asc' | 'desc' = 'asc',
 ): { items: PackedTimelineEvent[]; rowCount: number } {
   const span = Math.max(1, axisMax - axisMin);
   const widthPx = Math.max(320, trackWidthPx);
 
-  const toPct = (v: number) => Math.max(0, Math.min(100, ((v - axisMin) / span) * 100));
+  const toPct = (v: number) => {
+    const norm = Math.max(0, Math.min(1, (v - axisMin) / span));
+    return direction === 'desc' ? (1 - norm) * 100 : norm * 100;
+  };
 
   const sorted = [...events].sort((a, b) => {
     const ka = orderMode === 'reading' ? a.chapter : (a.timeKey ?? a.chapter);
     const kb = orderMode === 'reading' ? b.chapter : (b.timeKey ?? b.chapter);
-    if (ka !== kb) return ka - kb;
+    if (ka !== kb) return direction === 'desc' ? kb - ka : ka - kb;
     return a.title.localeCompare(b.title);
   });
 
@@ -248,18 +252,21 @@ export function packLaneEvents(
 
   for (const ev of sorted) {
     const posVal = orderMode === 'reading' ? ev.chapter : (ev.timeKey ?? ev.chapter);
-    const rawLeftPct = toPct(posVal);
     const clampedUntil = ev.until !== undefined ? Math.min(ev.until, axisMax) : undefined;
     const hasSpan = orderMode === 'reading' && clampedUntil !== undefined && clampedUntil > ev.chapter;
-    const rightPct = hasSpan ? toPct(clampedUntil!) : rawLeftPct;
-    const widthPct = hasSpan ? Math.max(4, rightPct - rawLeftPct) : null;
+
+    const pStart = toPct(posVal);
+    const pEnd = hasSpan ? toPct(clampedUntil!) : pStart;
+    const rawLeftPct = Math.min(pStart, pEnd);
+    const rawRightPct = Math.max(pStart, pEnd);
+    const widthPct = hasSpan ? Math.max(4, rawRightPct - rawLeftPct) : null;
 
     const estLabelPx = Math.min(198, Math.max(82, ev.title.length * 6.9 + 26));
     const rawLeftPx = (rawLeftPct / 100) * widthPx;
     const spanPx = widthPct !== null ? (widthPct / 100) * widthPx : estLabelPx;
     const itemWidthPx = Math.max(estLabelPx, spanPx);
     const startPx = hasSpan
-      ? Math.max(4, rawLeftPx)
+      ? Math.max(4, Math.min(rawLeftPx, Math.max(4, widthPx - itemWidthPx - 8)))
       : Math.max(4, Math.min(rawLeftPx, Math.max(4, widthPx - itemWidthPx - 8)));
     const endPx = startPx + itemWidthPx + 10;
     const leftPct = (startPx / widthPx) * 100;
@@ -343,6 +350,14 @@ export function getEntryActiveRelationSummaries(
  * Pure formula generator for Kind-Adapted Entry Creation & Multi-Entry Connected Batch Discovery.
  * Produces standard Chronicle formula lines so every item compiles cleanly through compileFormulas().
  */
+export interface BatchEntryUnlinkDraft {
+  id: string;
+  relationTypeId: string;
+  targetEntryId: string;
+  /** Optional display hint for the target entry */
+  targetName?: string;
+}
+
 export interface BatchEntryDraft {
   tempId: string;
   isExisting: boolean;
@@ -355,6 +370,16 @@ export interface BatchEntryDraft {
   fields: Record<string, string>;
   /** Optional map of entry-fieldId -> resolved target ref (e.g. "^Seer") */
   entryFieldRefs?: Record<string, string>;
+  /** Optional new name when renaming an existing entry inside Batch */
+  renameTo?: string;
+  /** Keep previous name as an alias when renaming (defaults to true) */
+  renameKeepAlias?: boolean;
+  /** Quotes attributed to this entry (`QUOTE(ref, "...")`) */
+  quotes?: string[];
+  /** Notes attached to this entry (`NOTE(ref, "...")`) */
+  notes?: string[];
+  /** Active connections to end (`UNLINK(ref, "rel", target)`) for existing entries */
+  unlinks?: BatchEntryUnlinkDraft[];
   suspected?: boolean;
 }
 
@@ -366,6 +391,8 @@ export interface BatchLinkDraft {
   role: string;
   note?: string;
   suspected?: boolean;
+  /** Defaults to 'link'; when 'unlink', emits UNLINK(from, rel, to) */
+  mode?: 'link' | 'unlink';
 }
 
 export interface BatchSceneContext {

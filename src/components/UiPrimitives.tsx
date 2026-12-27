@@ -248,3 +248,161 @@ export function ModalSheet({
 
   return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 }
+
+interface ConfirmDialogProps {
+  open: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+  title: string;
+  description: React.ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: 'danger' | 'accent';
+  busy?: boolean;
+}
+
+/**
+ * Uniform confirmation dialog built on ModalSheet for permanent purges,
+ * safety snapshot restores, and irreversible actions.
+ */
+export function ConfirmDialog({
+  open,
+  onClose,
+  onConfirm,
+  title,
+  description,
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  tone = 'accent',
+  busy = false,
+}: ConfirmDialogProps) {
+  return (
+    <ModalSheet
+      open={open}
+      onClose={onClose}
+      title={title}
+      maxWidthClass="max-w-md"
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:border-[var(--border-strong)] disabled:opacity-50 cursor-pointer"
+          >
+            {cancelLabel}
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-50 cursor-pointer ${
+              tone === 'danger'
+                ? 'bg-[var(--danger)] hover:opacity-90'
+                : 'bg-[var(--accent)] hover:bg-[var(--accent-hover)]'
+            }`}
+          >
+            {busy ? 'Working…' : confirmLabel}
+          </button>
+        </div>
+      }
+    >
+      <div className="px-4 sm:px-5 py-4 text-sm text-[var(--ink-muted)] leading-relaxed">
+        {description}
+      </div>
+    </ModalSheet>
+  );
+}
+
+interface EmptyStateProps {
+  icon?: React.ReactNode;
+  title: string;
+  description?: React.ReactNode;
+  action?: React.ReactNode;
+  compact?: boolean;
+  className?: string;
+}
+
+/**
+ * Uniform empty-state surface across Library, Inbox, Theories, Gallery, and Logs.
+ */
+export function EmptyState({
+  icon,
+  title,
+  description,
+  action,
+  compact = false,
+  className = '',
+}: EmptyStateProps) {
+  return (
+    <div
+      className={`rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] text-center ${
+        compact ? 'px-4 py-7' : 'px-6 py-11'
+      } ${className}`}
+    >
+      {icon && (
+        <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--surface-2)] text-[var(--muted)]">
+          {icon}
+        </div>
+      )}
+      <p className="text-sm font-semibold text-[var(--ink)]">{title}</p>
+      {description && (
+        <p className="mx-auto mt-1 max-w-md text-xs text-[var(--muted)] leading-relaxed">
+          {description}
+        </p>
+      )}
+      {action && <div className="mt-4 flex justify-center">{action}</div>}
+    </div>
+  );
+}
+
+interface ProgressiveListFooterProps {
+  shownCount: number;
+  totalCount: number;
+  remainingCount: number;
+  nextStepCount: number;
+  onShowMore: () => void;
+  onShowAll: () => void;
+  itemLabel?: string;
+}
+
+/**
+ * Uniform pagination footer for progressively rendered large lists.
+ */
+export function ProgressiveListFooter({
+  shownCount,
+  totalCount,
+  remainingCount,
+  nextStepCount,
+  onShowMore,
+  onShowAll,
+  itemLabel = 'items',
+}: ProgressiveListFooterProps) {
+  if (remainingCount <= 0) return null;
+  return (
+    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs">
+      <span className="text-[var(--ink-muted)] font-mono tabular-nums">
+        Showing {shownCount} of {totalCount} {itemLabel}
+      </span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onShowMore}
+          className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1 font-semibold text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+        >
+          Show {nextStepCount} more
+        </button>
+        {remainingCount > nextStepCount && (
+          <button
+            type="button"
+            onClick={onShowAll}
+            className="rounded-lg px-2.5 py-1 font-medium text-[var(--ink-muted)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+          >
+            Show all ({totalCount})
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+

@@ -328,6 +328,15 @@ export async function compressImageFile(
   }
 }
 
+type MediaStorageErrorListener = (errorMessage: string) => void;
+let mediaStorageErrorListener: MediaStorageErrorListener | null = null;
+
+export function setMediaStorageErrorListener(
+  listener: MediaStorageErrorListener | null,
+): void {
+  mediaStorageErrorListener = listener;
+}
+
 export async function saveMediaBlob(
   key: string,
   blob: Blob,
@@ -351,9 +360,18 @@ export async function saveMediaBlob(
       tx.objectStore(BLOB_STORE).put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Media IndexedDB write aborted'));
     });
-  } catch {
-    // ignore IDB errors; objectUrl cache still holds in-memory blob
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : String(err || 'Browser image storage full');
+    try {
+      mediaStorageErrorListener?.(
+        `Could not save image to browser storage (${msg}). It may disappear after reload — free space or export a backup.`,
+      );
+    } catch {
+      // ignore listener errors
+    }
   }
 
   // Also mirror to linked local folder if user connected one and granted permission
@@ -560,5 +578,6 @@ export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }

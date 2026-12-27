@@ -18,6 +18,8 @@ import {
   pruneUnusedMediaBlobs,
   type MediaStorageStats,
 } from '../data/mediaStore';
+import { loadAllSafetySnapshotDbs } from '../data/storage';
+import { collectActiveMediaBlobKeys } from '../utils/storageCompaction';
 import { resolveLocationRelationIds } from '../utils/atlasJourney';
 import { StudioAccordionSection } from './StudioAccordionSection';
 import { SearchInput } from './UiPrimitives';
@@ -418,17 +420,12 @@ export function StudioMediaStorageSection({
     setBusy(true);
     setStatusMsg(null);
     try {
-      const activeKeys = new Set<string>();
-      for (const m of db.media) {
-        if (m.deletedAt === null && m.blobKey) activeKeys.add(m.blobKey);
-      }
-      for (const map of db.storyMaps ?? []) {
-        if (map.deletedAt === null && map.imageBlobKey) activeKeys.add(map.imageBlobKey);
-      }
+      const snapshotDbs = await loadAllSafetySnapshotDbs();
+      const activeKeys = collectActiveMediaBlobKeys(db, snapshotDbs);
       const res = await pruneUnusedMediaBlobs(activeKeys);
       setStatusMsg(
         res.removed > 0
-          ? `Removed ${res.removed} unused image(s) and freed ${formatBytes(res.freedBytes)}.`
+          ? `Removed ${res.removed} unused image(s) and freed ${formatBytes(res.freedBytes)} (binned items & Safety Snapshots protected).`
           : 'Storage is already clean — no unused image files found.',
       );
       await refreshStats();

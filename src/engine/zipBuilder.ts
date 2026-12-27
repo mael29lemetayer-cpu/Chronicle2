@@ -144,3 +144,116 @@ export function buildZipArchive(
   output.set(eocd, cursor);
   return output;
 }
+
+async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('Deflate decompression is not supported in this environment.');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  await writer.write(new Uint8Array(compressed));
+  await writer.close();
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      total += value.length;
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+/**
+ * Zero-dependency PKZIP archive reader supporting Store (method 0) and Deflate (method 8)
+ * with CRC-32 integrity checks.
+ */
+export async function parseZipArchive(bytes: Uint8Array): Promise<ZipFileEntry[]> {
+  if (bytes.length < 22) {
+    throw new Error('Invalid ZIP file (too small).');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end
+  const minEocdOffset = Math.max(0, bytes.length - 65557);
+  let eocdOffset = -1;
+  for (let i = bytes.length - 22; i >= minEocdOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Invalid ZIP file (missing central directory).');
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const centralDirOffset = view.getUint32(eocdOffset + 16, true);
+  const decoder = new TextDecoder();
+  const entries: ZipFileEntry[] = [];
+
+  let cursor = centralDirOffset;
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > bytes.length || view.getUint32(cursor, true) !== 0x02014b50) {
+      throw new Error('Corrupted ZIP central directory.');
+    }
+    const method = view.getUint16(cursor + 10, true);
+    const expectedCrc = view.getUint32(cursor + 16, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const localHeaderOffset = view.getUint32(cursor + 42, true);
+
+    const path = sanitizeZipPath(
+      decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLen)),
+    );
+    cursor += 46 + nameLen + extraLen + commentLen;
+
+    // Skip directories
+    if (!path || path.endsWith('/')) continue;
+
+    if (
+      localHeaderOffset + 30 > bytes.length ||
+      view.getUint32(localHeaderOffset, true) !== 0x04034b50
+    ) {
+      throw new Error(`Corrupted ZIP entry header for "${path}".`);
+    }
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > bytes.length) {
+      throw new Error(`Truncated ZIP entry data for "${path}".`);
+    }
+
+    const rawSlice = bytes.subarray(dataStart, dataEnd);
+    let content: Uint8Array;
+    if (method === 0) {
+      content = rawSlice.slice();
+    } else if (method === 8) {
+      content = await inflateRawBytes(rawSlice);
+    } else {
+      throw new Error(`Unsupported ZIP compression method (${method}) for "${path}".`);
+    }
+
+    const actualCrc = computeCrc32(content);
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`CRC checksum mismatch for "${path}" — archive may be corrupted.`);
+    }
+
+    entries.push({ path, content });
+  }
+
+  return entries;
+}
+

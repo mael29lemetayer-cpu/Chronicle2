@@ -104,6 +104,7 @@ import { usePersistentState } from '../hooks/usePersistentState';
 import {
   getEffectiveWorkspaceSettings,
   isEntryDiscoveredAt,
+  shouldShowFutureNodesOnMindmap,
 } from '../utils/temporalAnalytics';
 import {
   computeAdaptiveColumnsLayout,
@@ -402,7 +403,21 @@ export function MindmapView({
   const portraitCacheRef = useRef<
     Map<string, { src: string; img: HTMLImageElement; ready: boolean }>
   >(new Map());
-  const [portraitTick, setPortraitTick] = useState(0);
+  const drawCanvasRef = useRef<() => void>(() => {});
+  const pendingDrawRafRef = useRef<number | null>(null);
+  const scheduleCanvasDraw = useCallback(() => {
+    if (pendingDrawRafRef.current !== null) return;
+    pendingDrawRafRef.current = requestAnimationFrame(() => {
+      pendingDrawRafRef.current = null;
+      drawCanvasRef.current();
+    });
+  }, []);
+  const labelWidthCacheRef = useRef<Map<string, number>>(new Map());
+  const dotPatternCacheRef = useRef<{
+    key: string;
+    pattern: CanvasPattern | null;
+  }>({ key: '', pattern: null });
+  const [, setPinVersion] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -555,7 +570,6 @@ export function MindmapView({
     lastTime: 0,
   });
   const flowPhaseRef = useRef(0);
-  const [flowTick, setFlowTick] = useState(0);
 
   const cancelCameraMotion = useCallback(() => {
     if (cameraAnimRafRef.current !== null) {
@@ -574,6 +588,10 @@ export function MindmapView({
       if (morphAnimRafRef.current !== null) {
         cancelAnimationFrame(morphAnimRafRef.current);
         morphAnimRafRef.current = null;
+      }
+      if (pendingDrawRafRef.current !== null) {
+        cancelAnimationFrame(pendingDrawRafRef.current);
+        pendingDrawRafRef.current = null;
       }
     };
   }, [cancelCameraMotion]);
@@ -655,17 +673,21 @@ export function MindmapView({
     onUpdateWorkspaceSettings?.({ fogOfWarMode: next });
   };
 
-  // Visible snapshots at current viewChapter (respects Chapter Fog of War)
+  // Visible snapshots at current viewChapter (chapter-accurate by default; respects Fog of War & Show Future setting)
+  const showFutureNodes = shouldShowFutureNodesOnMindmap(
+    fogMode,
+    Boolean(settings?.showFutureEntries),
+  );
   const visibleSnapshots = useMemo(
     () =>
       getVisibleEntrySnapshots(index, entries, kinds, story.viewChapter, {
-        showFuture: fogMode === 'off' || fogMode === 'dim',
+        showFuture: showFutureNodes,
       }).filter((snap) => {
         if (hideInactive && snap.statusInactive) return false;
         if (hideMinor && snap.entry.minor) return false;
         return true;
       }),
-    [index, entries, kinds, story.viewChapter, fogMode, hideInactive, hideMinor],
+    [index, entries, kinds, story.viewChapter, showFutureNodes, hideInactive, hideMinor],
   );
 
   const snapshotsById = useMemo(
@@ -688,7 +710,7 @@ export function MindmapView({
       img.onload = () => {
         if (cancelled) return;
         record.ready = true;
-        setPortraitTick((t) => t + 1);
+        scheduleCanvasDraw();
       };
       img.src = src;
     };
@@ -900,8 +922,8 @@ export function MindmapView({
   // Guard: if saved focus entry no longer exists (e.g., deleted or ahead of chapter), clear gracefully
   const effectiveFocusEntryId = useMemo(() => {
     if (!focusEntryId) return null;
-    return entriesById.has(focusEntryId) ? focusEntryId : null;
-  }, [focusEntryId, entriesById]);
+    return snapshotsById.has(focusEntryId) ? focusEntryId : null;
+  }, [focusEntryId, snapshotsById]);
 
   // Focus mode N-hop neighborhood
   const focusAllowedIds = useMemo(() => {
@@ -1312,7 +1334,6 @@ export function MindmapView({
 
   // Positions & Camera
   const positionsRef = useRef<Map<string, NodePos>>(new Map());
-  const [layoutTick, setLayoutTick] = useState(0);
   const [camera, setCamera] = useState<ViewportCamera>(() => {
     const c = !initialFocusEntryId ? savedMindmapMem?.camera : undefined;
     if (
@@ -1379,7 +1400,7 @@ export function MindmapView({
   );
 
   const commitPositionsSmoothly = useCallback(
-    (nextMap: Map<string, NodePos>, allowMorph = true) => {
+    (nextMap: Map<string, NodePos>, allowMorph = true, deferDraw = false) => {
       if (morphAnimRafRef.current !== null) {
         cancelAnimationFrame(morphAnimRafRef.current);
         morphAnimRafRef.current = null;
@@ -1396,7 +1417,9 @@ export function MindmapView({
 
       if (!shouldMorph) {
         positionsRef.current = nextMap;
-        setLayoutTick((t) => t + 1);
+        if (!deferDraw) {
+          scheduleCanvasDraw();
+        }
         return;
       }
 
@@ -1423,24 +1446,25 @@ export function MindmapView({
           });
         }
         positionsRef.current = frameMap;
-        setLayoutTick((t) => t + 1);
+        drawCanvasRef.current();
         if (rawT < 1) {
           morphAnimRafRef.current = requestAnimationFrame(step);
         } else {
           positionsRef.current = nextMap;
+          drawCanvasRef.current();
           morphAnimRafRef.current = null;
         }
       };
       morphAnimRafRef.current = requestAnimationFrame(step);
     },
-    [],
+    [scheduleCanvasDraw],
   );
 
   const fitCameraToNodes = useCallback(
-    (nodeIds: string[]) => {
+    (nodeIds: string[], instant = false) => {
       const container = containerRef.current;
       if (!container || nodeIds.length === 0) {
-        animateCameraTo({ x: 0, y: 0, zoom: 1 });
+        animateCameraTo({ x: 0, y: 0, zoom: 1 }, instant ? 0 : undefined);
         return;
       }
       const rect = container.getBoundingClientRect();
@@ -1486,11 +1510,14 @@ export function MindmapView({
       const availH = Math.max(220, rect.height);
       const zoom = Math.max(MIN_ZOOM, Math.min(1.35, Math.min(availW / spanX, availH / spanY)));
 
-      animateCameraTo({
-        x: -cx * zoom - (inspectorReserve ? inspectorReserve * 0.42 : 0),
-        y: -cy * zoom,
-        zoom,
-      });
+      animateCameraTo(
+        {
+          x: -cx * zoom - (inspectorReserve ? inspectorReserve * 0.42 : 0),
+          y: -cy * zoom,
+          zoom,
+        },
+        instant ? 0 : undefined,
+      );
     },
     [selectedNodeId, clusterLayoutResult, layoutMode, animateCameraTo],
   );
@@ -1510,13 +1537,18 @@ export function MindmapView({
     [animateCameraTo],
   );
 
+  const forceLayoutCacheKeyRef = useRef<string>('');
+  const lastStructuralLayoutKeyRef = useRef<string>('');
+  const prevRenderedNodeCountRef = useRef<number>(0);
+
   const applyLayout = useCallback(
-    (mode: LayoutMode, forceReset = false) => {
+    (mode: LayoutMode, forceReset = false, allowMorph = true, deferDraw = false) => {
       const spacingConfig = {
         spacingScale,
         ringGapScale,
         preventOverlap,
         staggerDenseRings,
+        overlapIterations: allowMorph ? 44 : 10,
       };
 
       if (clusterLayoutResult && mode === 'force') {
@@ -1528,7 +1560,7 @@ export function MindmapView({
           ? resolveNodeOverlaps(rawClusterPts, {
               minDistX: 98 * spacingScale,
               minDistY: 66 * spacingScale,
-              iterations: 28,
+              iterations: allowMorph ? 28 : 10,
             })
           : rawClusterPts;
         const nextMap = new Map(positionsRef.current);
@@ -1537,7 +1569,7 @@ export function MindmapView({
         }
         radialHopDepthRef.current = new Map();
         radialMaxHopRef.current = 0;
-        commitPositionsSmoothly(nextMap);
+        commitPositionsSmoothly(nextMap, allowMorph, deferDraw);
         return;
       }
 
@@ -1555,7 +1587,7 @@ export function MindmapView({
         for (const [id, pt] of pts.entries()) {
           nextMap.set(id, { x: pt.x, y: pt.y, vx: 0, vy: 0, pinned: false });
         }
-        commitPositionsSmoothly(nextMap);
+        commitPositionsSmoothly(nextMap, allowMorph, deferDraw);
         return;
       }
 
@@ -1575,11 +1607,22 @@ export function MindmapView({
         for (const [id, pt] of pts.entries()) {
           nextMap.set(id, { x: pt.x, y: pt.y, vx: 0, vy: 0, pinned: false });
         }
-        commitPositionsSmoothly(nextMap);
+        commitPositionsSmoothly(nextMap, allowMorph, deferDraw);
         return;
       }
 
-      // Whole map force-directed layout
+      // Whole map force-directed layout: positions are computed once across allLinkableEntries
+      // so scrubbing the chapter slider reveals/hides nodes at stable coordinates in 0ms.
+      const forceCacheKey = `${story.id}|${allLinkableEntries.length}|${spacingScale}|${preventOverlap}|${layouts.length}`;
+      if (
+        !forceReset &&
+        forceLayoutCacheKeyRef.current === forceCacheKey &&
+        positionsRef.current.size >= allLinkableEntries.length &&
+        renderedNodeIds.every((id) => positionsRef.current.has(id))
+      ) {
+        return;
+      }
+
       radialHopDepthRef.current = new Map();
       radialMaxHopRef.current = 0;
       const savedMap = new Map(
@@ -1696,7 +1739,8 @@ export function MindmapView({
         }
       }
 
-      commitPositionsSmoothly(posMap, forceReset);
+      forceLayoutCacheKeyRef.current = forceCacheKey;
+      commitPositionsSmoothly(posMap, allowMorph && forceReset, deferDraw);
     },
     [
       allLinkableEntries,
@@ -1722,20 +1766,55 @@ export function MindmapView({
     ],
   );
 
-  // Recompute layout & fit cleanly when layout mode, clusters, focus entry, spacing, or visible nodes change
+  // Recompute layout & fit cleanly when layout mode, clusters, focus entry, spacing, or visible nodes change.
+  // When ONLY the chapter slider moves (structuralKey unchanged), avoid force-resetting, morph-looping, or
+  // yanking the camera so chapter-by-chapter real-time scrubbing stays instant at 60fps.
   useEffect(() => {
+    const spotlightSig = Array.from(spotlightGroupIds).sort().join(',');
+    const structuralKey = [
+      story.id,
+      layoutMode,
+      clusterKindId,
+      clusterDepth,
+      clusterEdgeMode,
+      showClusterOthers ? 1 : 0,
+      isolateSpotlight ? 1 : 0,
+      spotlightSig,
+      spotlightBridgesOnly ? 1 : 0,
+      spotlightOverlapOnly ? 1 : 0,
+      effectiveFocusEntryId ?? '',
+      focusHops,
+      hideIsolated ? 1 : 0,
+      includeFieldRefs ? 1 : 0,
+      spacingScale,
+      ringGapScale,
+      preventOverlap ? 1 : 0,
+      staggerDenseRings ? 1 : 0,
+    ].join('|');
+
+    const structuralChanged = lastStructuralLayoutKeyRef.current !== structuralKey;
+    const prevCount = prevRenderedNodeCountRef.current;
+    lastStructuralLayoutKeyRef.current = structuralKey;
+    prevRenderedNodeCountRef.current = renderedNodeIds.length;
+
     const isForceReset =
-      layoutMode !== 'force' ||
-      Boolean(clusterKindId) ||
-      spacingScale !== DEFAULT_MINDMAP_SPACING_CONFIG.spacingScale ||
-      preventOverlap !== DEFAULT_MINDMAP_SPACING_CONFIG.preventOverlap;
-    applyLayout(layoutMode, isForceReset);
+      structuralChanged &&
+      (layoutMode !== 'force' ||
+        Boolean(clusterKindId) ||
+        spacingScale !== DEFAULT_MINDMAP_SPACING_CONFIG.spacingScale ||
+        preventOverlap !== DEFAULT_MINDMAP_SPACING_CONFIG.preventOverlap);
+
+    applyLayout(layoutMode, isForceReset, structuralChanged, !structuralChanged);
+
     if (skipInitialAutoFitRef.current) {
       skipInitialAutoFitRef.current = false;
       return;
     }
+    const shouldAutoFit = structuralChanged || (prevCount === 0 && renderedNodeIds.length > 0);
+    if (!shouldAutoFit) return;
+
     const timer = window.setTimeout(() => {
-      fitCameraToNodes(renderedNodeIds);
+      fitCameraToNodes(renderedNodeIds, !structuralChanged);
     }, 30);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1786,7 +1865,7 @@ export function MindmapView({
       last = now;
       const cycle = Math.max(500, motionProfileRef.current.flowCycleMs || 1600);
       flowPhaseRef.current = (flowPhaseRef.current + (dt / cycle) * 32) % 32;
-      setFlowTick((t) => (t + 1) % 100000);
+      drawCanvasRef.current();
       rafId = requestAnimationFrame(step);
     };
     rafId = requestAnimationFrame(step);
@@ -1823,16 +1902,54 @@ export function MindmapView({
     [degreeById, effectiveFocusEntryId, layoutMode],
   );
 
-  // Draw Canvas
-  useEffect(() => {
+  // Cached theme tokens (avoids calling getComputedStyle on every single frame)
+  const themeColors = useMemo(() => {
+    if (typeof document === 'undefined') {
+      return {
+        bgColor: '#FAF7F2',
+        textColor: '#1C1917',
+        mutedColor: '#78716C',
+        surfaceColor: '#FFFFFF',
+        borderColor: '#E7E5E4',
+      };
+    }
+    const styles = getComputedStyle(document.documentElement);
+    return {
+      bgColor: styles.getPropertyValue('--canvas-bg').trim() || '#FAF7F2',
+      textColor: styles.getPropertyValue('--text').trim() || '#1C1917',
+      mutedColor: styles.getPropertyValue('--muted').trim() || '#78716C',
+      surfaceColor: styles.getPropertyValue('--surface').trim() || '#FFFFFF',
+      borderColor: styles.getPropertyValue('--border').trim() || '#E7E5E4',
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [themeMode, themeTick]);
+
+  // Cached color adapter per theme (O(1) lookup per node & edge instead of per-frame hex/HSL math)
+  const getAdaptedColor = useMemo(() => {
+    const cache = new Map<string, string>();
+    return (hex: string): string => {
+      let adapted = cache.get(hex);
+      if (adapted === undefined) {
+        adapted = adaptColorForTheme(hex, themeMode, colorVibrancy, autoDarkContrast);
+        cache.set(hex, adapted);
+      }
+      return adapted;
+    };
+  }, [themeMode, colorVibrancy, autoDarkContrast]);
+
+  // Draw Canvas (imperative callback invoked once per render effect and directly by RAF/drag/portrait callbacks)
+  const drawCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const rect = container.getBoundingClientRect();
+    const width = size.width > 0 ? size.width : container.clientWidth;
+    const height = size.height > 0 ? size.height : container.clientHeight;
+    if (width <= 0 || height <= 0) return;
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pxW = Math.max(1, Math.floor(rect.width * dpr));
-    const pxH = Math.max(1, Math.floor(rect.height * dpr));
+    const pxW = Math.max(1, Math.floor(width * dpr));
+    const pxH = Math.max(1, Math.floor(height * dpr));
     if (canvas.width !== pxW || canvas.height !== pxH) {
       canvas.width = pxW;
       canvas.height = pxH;
@@ -1840,33 +1957,50 @@ export function MindmapView({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const styles = getComputedStyle(document.documentElement);
-    const bgColor = styles.getPropertyValue('--canvas-bg').trim() || '#FAF7F2';
-    const textColor = styles.getPropertyValue('--text').trim() || '#1C1917';
-    const mutedColor = styles.getPropertyValue('--muted').trim() || '#78716C';
-    const surfaceColor = styles.getPropertyValue('--surface').trim() || '#FFFFFF';
-    const borderColor = styles.getPropertyValue('--border').trim() || '#E7E5E4';
+    const { bgColor, textColor, mutedColor, surfaceColor, borderColor } = themeColors;
 
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, rect.width, rect.height);
+    ctx.fillRect(0, 0, width, height);
 
-    // Subtle dot grid
-    const gridSpacing = 28 * camera.zoom;
+    // Subtle dot grid via cached CanvasPattern (1 fillRect instead of 1,600+ per frame)
+    const gridSpacing = Math.round(28 * camera.zoom);
     if (gridSpacing >= 12) {
-      ctx.fillStyle = borderColor;
-      const offsetX = (((rect.width / 2 + camera.x) % gridSpacing) + gridSpacing) % gridSpacing;
-      const offsetY = (((rect.height / 2 + camera.y) % gridSpacing) + gridSpacing) % gridSpacing;
-      for (let gx = offsetX; gx < rect.width; gx += gridSpacing) {
-        for (let gy = offsetY; gy < rect.height; gy += gridSpacing) {
-          ctx.fillRect(gx, gy, 1.2, 1.2);
+      const patternKey = `${gridSpacing}|${borderColor}`;
+      let pat = dotPatternCacheRef.current.key === patternKey ? dotPatternCacheRef.current.pattern : null;
+      if (dotPatternCacheRef.current.key !== patternKey && typeof document !== 'undefined') {
+        const tile = document.createElement('canvas');
+        tile.width = gridSpacing;
+        tile.height = gridSpacing;
+        const tctx = tile.getContext('2d');
+        if (tctx) {
+          tctx.fillStyle = borderColor;
+          tctx.fillRect(0, 0, 1.3, 1.3);
         }
+        pat = ctx.createPattern(tile, 'repeat');
+        dotPatternCacheRef.current = { key: patternKey, pattern: pat };
+      }
+      if (pat) {
+        const offsetX = (((width / 2 + camera.x) % gridSpacing) + gridSpacing) % gridSpacing;
+        const offsetY = (((height / 2 + camera.y) % gridSpacing) + gridSpacing) % gridSpacing;
+        ctx.save();
+        ctx.translate(offsetX, offsetY);
+        ctx.fillStyle = pat;
+        ctx.fillRect(-offsetX, -offsetY, width + gridSpacing, height + gridSpacing);
+        ctx.restore();
       }
     }
 
-    ctx.translate(rect.width / 2 + camera.x, rect.height / 2 + camera.y);
+    ctx.translate(width / 2 + camera.x, height / 2 + camera.y);
     ctx.scale(camera.zoom, camera.zoom);
+
+    // Visible world bounds (with generous margin for labels/curves) for lossless offscreen culling
+    const cullPad = 140 / Math.max(0.08, camera.zoom);
+    const viewMinX = (-width / 2 - camera.x) / camera.zoom - cullPad;
+    const viewMaxX = (width / 2 - camera.x) / camera.zoom + cullPad;
+    const viewMinY = (-height / 2 - camera.y) / camera.zoom - cullPad;
+    const viewMaxY = (height / 2 - camera.y) / camera.zoom + cullPad;
 
     const posMap = positionsRef.current;
     // Scale screen-constant glyphs smoothly across the expanded 5%–600% zoom range
@@ -2063,6 +2197,15 @@ export function MindmapView({
       const idx = pairSeen.get(k) ?? 0;
       pairSeen.set(k, idx + 1);
 
+      if (
+        (a.x < viewMinX && b.x < viewMinX) ||
+        (a.x > viewMaxX && b.x > viewMaxX) ||
+        (a.y < viewMinY && b.y < viewMinY) ||
+        (a.y > viewMaxY && b.y > viewMaxY)
+      ) {
+        return;
+      }
+
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy) || 1;
@@ -2194,12 +2337,7 @@ export function MindmapView({
         const isAnchorEdge =
           Boolean(highlightAnchorId) &&
           (fe.fromId === highlightAnchorId || fe.toId === highlightAnchorId);
-        const adaptedFieldColor = adaptColorForTheme(
-          fe.color,
-          themeMode,
-          colorVibrancy,
-          autoDarkContrast,
-        );
+        const adaptedFieldColor = getAdaptedColor(fe.color);
         drawCurvedEdge(fe.fromId, fe.toId, adaptedFieldColor, fe.fieldLabel, {
           directed: true,
           lineStyle: 'dotted',
@@ -2215,12 +2353,7 @@ export function MindmapView({
         const isAnchorEdge =
           Boolean(highlightAnchorId) &&
           (lk.fromId === highlightAnchorId || lk.toId === highlightAnchorId);
-        const adaptedRelColor = adaptColorForTheme(
-          rel.color,
-          themeMode,
-          colorVibrancy,
-          autoDarkContrast,
-        );
+        const adaptedRelColor = getAdaptedColor(rel.color);
         drawCurvedEdge(lk.fromId, lk.toId, adaptedRelColor, lk.role ? lk.role : rel.name, {
           directed: rel.directed,
           lineStyle: rel.lineStyle,
@@ -2254,6 +2387,9 @@ export function MindmapView({
       const entry = entriesById.get(id);
       const pos = posMap.get(id);
       if (!entry || !pos) continue;
+      if (pos.x < viewMinX || pos.x > viewMaxX || pos.y < viewMinY || pos.y > viewMaxY) {
+        continue;
+      }
       const kind = kindsById.get(entry.kindId);
       if (!kind) continue;
 
@@ -2279,12 +2415,7 @@ export function MindmapView({
       ctx.save();
       ctx.globalAlpha = alpha;
 
-      const adaptedKindColor = adaptColorForTheme(
-        kind.color,
-        themeMode,
-        colorVibrancy,
-        autoDarkContrast,
-      );
+      const adaptedKindColor = getAdaptedColor(kind.color);
 
       if (isPathNode || isFocused || isSelected || isHovered) {
         drawNodeShape(ctx, kind.shape, pos.x, pos.y, radius + 5);
@@ -2402,17 +2533,25 @@ export function MindmapView({
     nodesToLabel.sort((a, b) => b.priority - a.priority);
     const placedRects: ScreenRect[] = [];
 
+    const labelWidthCache = labelWidthCacheRef.current;
     for (const item of nodesToLabel) {
       const fontWorld = item.bold ? boldLabelFontWorld : labelFontWorld;
-      ctx.font = `${item.bold ? 700 : 600} ${fontWorld}px "Plus Jakarta Sans", sans-serif`;
-      const twWorld = ctx.measureText(item.entry.name).width;
+      const cacheKey = `${item.bold ? 'b' : 'n'}:${item.entry.name}`;
+      let baseW12 = labelWidthCache.get(cacheKey);
+      if (baseW12 === undefined) {
+        ctx.font = `${item.bold ? 700 : 600} 12px "Plus Jakarta Sans", sans-serif`;
+        baseW12 = ctx.measureText(item.entry.name).width;
+        if (labelWidthCache.size > 1500) labelWidthCache.clear();
+        labelWidthCache.set(cacheKey, baseW12);
+      }
+      const twWorld = baseW12 * (fontWorld / 12);
       const padXWorld = 4 * invZoom;
       const boxHWorld = 15 * invZoom;
       const topWorld = item.pos.y + item.radius + 3 * invZoom;
 
       // Project label rect to screen pixels for accurate overlap checks
-      const screenCx = rect.width / 2 + camera.x + item.pos.x * camera.zoom;
-      const screenTop = rect.height / 2 + camera.y + topWorld * camera.zoom;
+      const screenCx = width / 2 + camera.x + item.pos.x * camera.zoom;
+      const screenTop = height / 2 + camera.y + topWorld * camera.zoom;
       const screenHalfW = ((twWorld + padXWorld * 2) * camera.zoom) / 2 + 2;
       const screenH = boxHWorld * camera.zoom + 2;
 
@@ -2447,10 +2586,8 @@ export function MindmapView({
 
     ctx.restore();
   }, [
-    layoutTick,
-    themeTick,
-    portraitTick,
-    flowTick,
+    themeColors,
+    getAdaptedColor,
     camera,
     layoutMode,
     renderedNodeIds,
@@ -2478,6 +2615,9 @@ export function MindmapView({
     isolateSpotlight,
     nodeGroupMembershipMap,
     story.roleMap.membership,
+    story.viewChapter,
+    fogMode,
+    index,
     pathHighlightLinks,
     pathHighlightNodes,
     showLinks,
@@ -2486,10 +2626,13 @@ export function MindmapView({
     top12ConnectedSet,
     getNodeRadius,
     size,
-    themeMode,
-    colorVibrancy,
-    autoDarkContrast,
   ]);
+
+  drawCanvasRef.current = drawCanvas;
+
+  useEffect(() => {
+    drawCanvas();
+  }, [drawCanvas]);
 
   // Pointer interactions
   const interactionRef = useRef<{
@@ -2683,7 +2826,7 @@ export function MindmapView({
         pos.x = world.x;
         pos.y = world.y;
         pos.pinned = true;
-        setLayoutTick((t) => t + 1);
+        scheduleCanvasDraw();
       }
     }
   };
@@ -3329,7 +3472,7 @@ export function MindmapView({
             <button
               type="button"
               onClick={() => patchPrefs({ connectionFilterMode: 'all', hideIsolated: false })}
-              className="absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--muted)] shadow-xs backdrop-blur-xs hover:border-[var(--accent)] hover:text-[var(--text)] cursor-pointer"
+              className="absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--muted)] shadow-xs hover:border-[var(--accent)] hover:text-[var(--text)] cursor-pointer"
             >
               <EyeOff className="h-3 w-3" />
               <span>
@@ -3352,7 +3495,7 @@ export function MindmapView({
           <button
             type="button"
             onClick={() => patchPrefs({ showClusterOthers: true })}
-            className="absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--muted)] shadow-xs backdrop-blur-xs hover:border-[var(--accent)] hover:text-[var(--text)] cursor-pointer"
+            className="absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-3 py-1 text-xs font-medium text-[var(--muted)] shadow-xs hover:border-[var(--accent)] hover:text-[var(--text)] cursor-pointer"
           >
             <Eye className="h-3 w-3" />
             <span>{hiddenClusterOthersCount} outside groups</span>
@@ -3365,7 +3508,7 @@ export function MindmapView({
           <div
             role="dialog"
             aria-label="Map options"
-            className="absolute top-3 left-3 right-3 z-20 max-h-[60%] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]/98 p-3 shadow-xl backdrop-blur-sm text-xs flex flex-col gap-3"
+            className="absolute top-3 left-3 right-3 z-20 max-h-[60%] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]/98 p-3 shadow-xl text-xs flex flex-col gap-3"
           >
             <div className="flex items-center justify-between">
               <span className="font-semibold text-[var(--text)]">Map Options</span>
@@ -4455,7 +4598,8 @@ export function MindmapView({
                     type="button"
                     onClick={() => {
                       selectedPos.pinned = false;
-                      setLayoutTick((t) => t + 1);
+                      setPinVersion((v) => v + 1);
+                      scheduleCanvasDraw();
                     }}
                     className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
                   >
@@ -4511,8 +4655,8 @@ export function MindmapView({
           </aside>
         )}
 
-        {/* Floating Glass Pan Mode + Fog of War + Zoom & Fit Controls */}
-        <div className="absolute bottom-3 right-3 flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)]/85 backdrop-blur-md p-1 shadow-sm">
+        {/* Floating Pan Mode + Fog of War + Zoom & Fit Controls */}
+        <div className="absolute bottom-3 right-3 flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)]/95 p-1 shadow-sm">
           <button
             type="button"
             onClick={() => setPanOnlyMode((v) => !v)}
@@ -4546,7 +4690,13 @@ export function MindmapView({
                   : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
               }`}
               aria-label={`Chapter Fog of War: ${fogMode}`}
-              title={`Chapter Fog of War (${fogMode}) — click to cycle Off / Dim / Hide`}
+              title={
+                fogMode === 'dim'
+                  ? 'Chapter Fog of War (Dim) — ghosting undiscovered future nodes at 28% opacity (click to cycle)'
+                  : fogMode === 'hide'
+                    ? 'Chapter Fog of War (Hide) — strictly hiding undiscovered entries until debut (click to cycle)'
+                    : 'Chapter Fog of War (Off) — following chapter timeline (click to cycle Dim / Hide)'
+              }
             >
               <CloudFog className="h-3.5 w-3.5" />
               <span className="hidden sm:inline capitalize">{fogMode === 'off' ? 'Fog' : fogMode}</span>
@@ -4775,7 +4925,7 @@ export function MindmapView({
         )}
 
         {/* Minimal Helper Legend */}
-        <div className="pointer-events-none hidden sm:block absolute bottom-3 left-3 rounded-lg bg-[var(--surface)]/85 px-2.5 py-1 text-[11px] text-[var(--muted)] backdrop-blur-xs border border-[var(--border)]">
+        <div className="pointer-events-none hidden sm:block absolute bottom-3 left-3 rounded-lg bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] text-[var(--muted)] border border-[var(--border)]">
           {panOnlyMode
             ? 'Pan mode — drag anywhere to move map · Click node to inspect · Scroll to zoom'
             : 'Click node to inspect · Double-click to focus · Drag node to pin · Scroll to zoom'}

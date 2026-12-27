@@ -162,18 +162,36 @@ export function InlineFieldEditor({
         />
       )}
 
-      <div className="flex items-center justify-between gap-2">
-        <label className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
-          <span>{story.vocabulary.unitShort}</span>
-          <input
-            type="number"
-            step="any"
-            value={chapter}
-            onChange={(e) => setChapter(e.target.value)}
-            aria-label="Chapter number"
-            className="w-16 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-xs font-mono-code text-[var(--ink)]"
-          />
-        </label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-1.5">
+          <label className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+            <span>{story.vocabulary.unitShort}</span>
+            <input
+              type="number"
+              step="any"
+              value={chapter}
+              onChange={(e) => setChapter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSave();
+                } else if (e.key === 'Escape') {
+                  onClose();
+                }
+              }}
+              aria-label="Chapter number"
+              className="w-16 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-xs font-mono-code text-[var(--ink)]"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={() => setChapter(chapter === '0' ? String(defaultChapter) : '0')}
+            title="Toggle between prologue/baseline (Ch 0) and current chapter"
+            className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[10px] font-mono-code text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+          >
+            {chapter === '0' ? `${story.vocabulary.unitShort} ${defaultChapter}` : `${story.vocabulary.unitShort} 0`}
+          </button>
+        </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -190,7 +208,7 @@ export function InlineFieldEditor({
             className="px-2.5 py-1 rounded text-xs font-medium bg-[var(--accent)] text-white disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
           >
             <Check className="w-3 h-3" />
-            Save
+            {field.type === 'list' ? 'Add' : 'Save'}
           </button>
         </div>
       </div>
@@ -225,6 +243,7 @@ export function InlineRelationAdder({
 }: InlineRelationAdderProps) {
   const [targetId, setTargetId] = useState('');
   const [role, setRole] = useState('');
+  const [suspected, setSuspected] = useState(false);
   const [chapter, setChapter] = useState(String(defaultChapter));
 
   const targetOptions = useMemo<SelectOption[]>(() => {
@@ -268,7 +287,8 @@ export function InlineRelationAdder({
       direction === 'out' || !rel.directed
         ? `${srcRef} ${phrase} ${tgtRef}`
         : `${tgtRef} ${phrase} ${srcRef}`;
-    const formula = role.trim() ? `${base} as ${quoteString(role.trim())}` : base;
+    const withRole = role.trim() ? `${base} as ${quoteString(role.trim())}` : base;
+    const formula = suspected ? `maybe ${withRole}` : withRole;
     onRunQuickFormula(formula, ch);
     onClose();
   };
@@ -291,6 +311,14 @@ export function InlineRelationAdder({
           type="text"
           value={role}
           onChange={(e) => setRole(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && targetId) {
+              e.preventDefault();
+              handleSave();
+            } else if (e.key === 'Escape') {
+              onClose();
+            }
+          }}
           placeholder={rel.roleLabel ? `${rel.roleLabel} (optional)` : 'Role / note (optional)'}
           aria-label="Link role"
           className="flex-1 min-w-[120px] px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
@@ -302,28 +330,72 @@ export function InlineRelationAdder({
             step="any"
             value={chapter}
             onChange={(e) => setChapter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && targetId) {
+                e.preventDefault();
+                handleSave();
+              } else if (e.key === 'Escape') {
+                onClose();
+              }
+            }}
             aria-label="Chapter number"
             className="w-16 px-1.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-xs font-mono-code text-[var(--ink)]"
           />
         </label>
       </div>
-      <div className="flex items-center justify-end gap-1.5">
-        <button
-          type="button"
-          onClick={onClose}
-          className="px-2 py-1 rounded text-xs text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] cursor-pointer"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          onClick={handleSave}
-          disabled={!targetId}
-          className="px-2.5 py-1 rounded text-xs font-medium bg-[var(--accent)] text-white disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
-        >
-          <Plus className="w-3 h-3" />
-          Link
-        </button>
+      {rel.rolePresets && rel.rolePresets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1">
+          {rel.rolePresets.slice(0, 6).map((preset) => {
+            const active = role.trim().toLowerCase() === preset.toLowerCase();
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setRole(active ? '' : preset)}
+                className={`px-2 py-0.5 rounded-md border text-[10.5px] transition-colors cursor-pointer ${
+                  active
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                {preset}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="flex items-center justify-between gap-2">
+        {story.features.theories ? (
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={suspected}
+              onChange={(e) => setSuspected(e.target.checked)}
+              className="rounded border-[var(--border)] accent-[var(--accent)]"
+            />
+            <span>Theory (maybe)</span>
+          </label>
+        ) : (
+          <span />
+        )}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-2 py-1 rounded text-xs text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={!targetId}
+            className="px-2.5 py-1 rounded text-xs font-medium bg-[var(--accent)] text-white disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
+          >
+            <Plus className="w-3 h-3" />
+            Link
+          </button>
+        </div>
       </div>
     </div>
   );

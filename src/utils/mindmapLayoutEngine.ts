@@ -14,6 +14,8 @@ export interface MindmapSpacingConfig {
   preventOverlap: boolean;
   /** Automatically splits crowded radial rings (e.g. hubs like Klein) into staggered concentric sub-rings */
   staggerDenseRings: boolean;
+  /** Optional relaxation iteration budget (defaults to 44; lower during live chapter scrubs for 60fps) */
+  overlapIterations?: number;
 }
 
 export const DEFAULT_MINDMAP_SPACING_CONFIG: MindmapSpacingConfig = {
@@ -52,6 +54,7 @@ export function clampSpacingConfig(
     ringGapScale: Number.isFinite(ringGapScale) ? ringGapScale : DEFAULT_MINDMAP_SPACING_CONFIG.ringGapScale,
     preventOverlap: partial?.preventOverlap ?? DEFAULT_MINDMAP_SPACING_CONFIG.preventOverlap,
     staggerDenseRings: partial?.staggerDenseRings ?? DEFAULT_MINDMAP_SPACING_CONFIG.staggerDenseRings,
+    overlapIterations: partial?.overlapIterations,
   };
 }
 
@@ -313,7 +316,7 @@ export function computeAdaptiveRadialLayout(
       minDistX: 98 * cfg.spacingScale,
       minDistY: 64 * cfg.spacingScale,
       anchorId: center,
-      iterations: 44,
+      iterations: cfg.overlapIterations ?? 44,
     });
     return { positions: separated, hopDepth, maxHop };
   }

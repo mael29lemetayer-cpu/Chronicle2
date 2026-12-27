@@ -1,5 +1,17 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowLeft, Check, Edit3, Sparkles } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Edit3,
+  Layers,
+  Plus,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
   CompiledStoryIndex,
   Entry,
@@ -12,6 +24,7 @@ import type {
 } from '../types/chronicle';
 import { formatUnitLabel, normalizeName } from '../engine/normalize';
 import { getEntrySnapshot } from '../engine/storyIndex';
+import { getEffectiveWorkspaceSettings } from '../utils/temporalAnalytics';
 import { EntryAvatar } from './KindIcon';
 import { ClickableFormulaText } from './ClickableFormulaText';
 import { SearchInput } from './UiPrimitives';
@@ -27,6 +40,11 @@ interface ChapterPageViewProps {
   onBack: () => void;
   backLabel?: string;
   onPeekEntry: (id: string) => void;
+  onNavigateChapter?: (chapter: UnitNumber) => void;
+  onOpenCaptureAtChapter?: (chapter: UnitNumber) => void;
+  onOpenCastInBatch?: (entryIds: string[], chapter: UnitNumber) => void;
+  onEditStatement?: (statementId: string, formulaText: string, chapter: UnitNumber) => void;
+  onDeleteStatement?: (statementId: string) => void;
   onSaveChapterJournal: (chapter: UnitNumber, title: string, summary: string) => void;
   onOpenDumpForChapter: (chapter: UnitNumber) => void;
 }
@@ -42,6 +60,11 @@ export function ChapterPageView({
   onBack,
   backLabel = 'Back',
   onPeekEntry,
+  onNavigateChapter,
+  onOpenCaptureAtChapter,
+  onOpenCastInBatch,
+  onEditStatement,
+  onDeleteStatement,
   onSaveChapterJournal,
   onOpenDumpForChapter,
 }: ChapterPageViewProps) {
@@ -52,6 +75,40 @@ export function ChapterPageView({
   const [entrySearch, setEntrySearch] = useState('');
   const [logSearch, setLogSearch] = useState('');
   const [notesSearch, setNotesSearch] = useState('');
+  const [editingStmtId, setEditingStmtId] = useState<string | null>(null);
+  const [editStmtText, setEditStmtText] = useState('');
+  const [confirmDeleteStmtId, setConfirmDeleteStmtId] = useState<string | null>(null);
+  const [jumpMenuOpen, setJumpMenuOpen] = useState(false);
+  const [jumpInput, setJumpInput] = useState('');
+  const jumpMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setTitle(journal?.title ?? '');
+    setSummary(journal?.summary ?? '');
+    setEditingStmtId(null);
+    setConfirmDeleteStmtId(null);
+    setJumpMenuOpen(false);
+    setJumpInput('');
+  }, [chapter, journal?.title, journal?.summary]);
+
+  useEffect(() => {
+    if (!jumpMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (jumpMenuRef.current && !jumpMenuRef.current.contains(e.target as Node)) {
+        setJumpMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setJumpMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [jumpMenuOpen]);
 
   const kindsById = useMemo(() => new Map(kinds.map((k) => [k.id, k])), [kinds]);
   const entriesById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
@@ -135,26 +192,222 @@ export function ChapterPageView({
 
   const totalChapterEntries = firstSeenEntries.length + seenEntries.length;
 
+  const chapterCastIds = useMemo(
+    () => Array.from(new Set([...firstSeenEntries, ...seenEntries].map((e) => e.id))),
+    [firstSeenEntries, seenEntries],
+  );
+
+  // Prev / Next chapter navigation (respects Spoiler Lock!)
+  const ws = getEffectiveWorkspaceSettings(story);
+  const spoilerCap = ws.spoilerLocked ? story.readingChapter : null;
+  const loggedChapters = useMemo(() => {
+    const set = new Set<number>();
+    for (const op of index.opsByChapter) {
+      if (spoilerCap !== null && op.chapter > spoilerCap) continue;
+      set.add(op.chapter);
+    }
+    for (const ch of index.chapters.keys()) {
+      if (spoilerCap !== null && ch > spoilerCap) continue;
+      set.add(ch);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [index.opsByChapter, index.chapters, spoilerCap]);
+
+  const prevLoggedChapter = useMemo(() => {
+    for (let i = loggedChapters.length - 1; i >= 0; i--) {
+      if (loggedChapters[i] < chapter) return loggedChapters[i];
+    }
+    return chapter > 1 ? chapter - 1 : null;
+  }, [loggedChapters, chapter]);
+
+  const nextLoggedChapter = useMemo(() => {
+    for (let i = 0; i < loggedChapters.length; i++) {
+      if (loggedChapters[i] > chapter) return loggedChapters[i];
+    }
+    const candidate = chapter + 1;
+    if (spoilerCap !== null && candidate > spoilerCap) return null;
+    if (story.totalChapters && candidate > story.totalChapters) return null;
+    return candidate;
+  }, [loggedChapters, chapter, spoilerCap, story.totalChapters]);
+
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 space-y-6">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <button
           type="button"
           onClick={onBack}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4 shrink-0" />
-          <span className="truncate max-w-[200px] sm:max-w-[280px]">{backLabel}</span>
+          <span className="truncate max-w-[180px] sm:max-w-[260px]">{backLabel}</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => onOpenDumpForChapter(chapter)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
-          Batch Extract {formatUnitLabel(story.vocabulary.unitShort, chapter)}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onNavigateChapter && (
+            <div ref={jumpMenuRef} className="relative inline-flex items-center">
+              <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+                <button
+                  type="button"
+                  disabled={prevLoggedChapter === null}
+                  onClick={() => prevLoggedChapter !== null && onNavigateChapter(prevLoggedChapter)}
+                  aria-label={
+                    prevLoggedChapter !== null
+                      ? `Previous ${story.vocabulary.unitSingular} (${prevLoggedChapter})`
+                      : `No previous ${story.vocabulary.unitSingular}`
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline font-mono-code tabular-nums">
+                    {prevLoggedChapter !== null
+                      ? formatUnitLabel(story.vocabulary.unitShort, prevLoggedChapter)
+                      : 'Prev'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setJumpMenuOpen((v) => !v)}
+                  aria-expanded={jumpMenuOpen}
+                  aria-label={`Jump to another ${story.vocabulary.unitSingular.toLowerCase()}`}
+                  title={`Click to jump to any ${story.vocabulary.unitSingular.toLowerCase()}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-[11px] font-mono-code font-semibold tabular-nums text-[var(--text)] hover:bg-[var(--surface-2)] border-x border-[var(--border)] cursor-pointer whitespace-nowrap"
+                >
+                  <span>{formatUnitLabel(story.vocabulary.unitShort, chapter)}</span>
+                  <ChevronDown className="w-3 h-3 text-[var(--muted)]" />
+                </button>
+                <button
+                  type="button"
+                  disabled={nextLoggedChapter === null}
+                  onClick={() => nextLoggedChapter !== null && onNavigateChapter(nextLoggedChapter)}
+                  aria-label={
+                    nextLoggedChapter !== null
+                      ? `Next ${story.vocabulary.unitSingular} (${nextLoggedChapter})`
+                      : `No next ${story.vocabulary.unitSingular}`
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  <span className="hidden sm:inline font-mono-code tabular-nums">
+                    {nextLoggedChapter !== null
+                      ? formatUnitLabel(story.vocabulary.unitShort, nextLoggedChapter)
+                      : 'Next'}
+                  </span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {jumpMenuOpen && (
+                <div className="absolute right-0 sm:left-0 top-full z-30 mt-1.5 w-64 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 shadow-xl space-y-2">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const parsed = Number.parseInt(jumpInput.trim(), 10);
+                      if (!Number.isFinite(parsed) || parsed < 0) return;
+                      const maxAllowed =
+                        spoilerCap !== null
+                          ? spoilerCap
+                          : story.totalChapters
+                            ? story.totalChapters
+                            : null;
+                      const clamped =
+                        maxAllowed !== null ? Math.min(parsed, maxAllowed) : parsed;
+                      onNavigateChapter(clamped);
+                      setJumpMenuOpen(false);
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="number"
+                      min={0}
+                      max={spoilerCap ?? story.totalChapters ?? undefined}
+                      value={jumpInput}
+                      onChange={(e) => setJumpInput(e.target.value)}
+                      placeholder={`Jump to ${story.vocabulary.unitSingular.toLowerCase()} #…`}
+                      aria-label={`Jump to ${story.vocabulary.unitSingular.toLowerCase()} number`}
+                      autoFocus
+                      className="flex-1 min-w-0 rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 text-xs font-mono-code tabular-nums text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-xs font-semibold text-white hover:opacity-95 cursor-pointer shrink-0"
+                    >
+                      Go
+                    </button>
+                  </form>
+
+                  {loggedChapters.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="px-1 text-[11px] font-medium text-[var(--muted)]">
+                        Logged {story.vocabulary.unitPlural.toLowerCase()} (newest first)
+                      </div>
+                      <div className="max-h-52 overflow-y-auto divide-y divide-[var(--border)]/60 rounded-lg border border-[var(--border)] bg-[var(--canvas)]/60">
+                        {loggedChapters
+                          .slice()
+                          .reverse()
+                          .map((chNum) => {
+                            const j = index.chapters.get(chNum);
+                            const isCurrent = chNum === chapter;
+                            return (
+                              <button
+                                key={chNum}
+                                type="button"
+                                onClick={() => {
+                                  onNavigateChapter(chNum);
+                                  setJumpMenuOpen(false);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                  isCurrent
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                                    : 'text-[var(--text)] hover:bg-[var(--surface)]'
+                                }`}
+                              >
+                                <span className="font-mono-code tabular-nums shrink-0">
+                                  {formatUnitLabel(story.vocabulary.unitShort, chNum)}
+                                </span>
+                                <span className="truncate text-[11px] text-[var(--muted)]">
+                                  {j?.title || ''}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {onOpenCaptureAtChapter && (
+            <button
+              type="button"
+              onClick={() => onOpenCaptureAtChapter(chapter)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-semibold rounded-lg bg-[var(--accent)] text-white hover:opacity-95 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Log {formatUnitLabel(story.vocabulary.unitShort, chapter)}
+            </button>
+          )}
+
+          {onOpenCastInBatch && chapterCastIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onOpenCastInBatch(chapterCastIds, chapter)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer whitespace-nowrap"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Open Cast in Batch ({chapterCastIds.length})
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onOpenDumpForChapter(chapter)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+            Batch Extract {formatUnitLabel(story.vocabulary.unitShort, chapter)}
+          </button>
+        </div>
       </div>
 
       {/* Chapter Header */}
@@ -351,16 +604,118 @@ export function ChapterPageView({
           <p className="text-xs text-[var(--muted)]">No log lines match “{logSearch}”.</p>
         ) : (
           <div className="divide-y divide-[var(--border)]">
-            {filteredChapterOps.map((op) => (
-              <div key={op.statementId} className="py-2 font-mono-code text-xs text-[var(--text)]">
-                <ClickableFormulaText
-                  text={op.formulaText}
-                  entries={entries}
-                  kinds={kinds}
-                  onClickEntry={onPeekEntry}
-                />
-              </div>
-            ))}
+            {filteredChapterOps.map((op) => {
+              const isEditingThis = editingStmtId === op.statementId;
+              const isDeletingThis = confirmDeleteStmtId === op.statementId;
+
+              return (
+                <div
+                  key={op.statementId}
+                  className="py-2.5 flex flex-col gap-2"
+                >
+                  {isEditingThis ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={editStmtText}
+                        onChange={(e) => setEditStmtText(e.target.value)}
+                        aria-label="Edit formula statement"
+                        className="flex-1 min-w-[220px] rounded-md border border-[var(--accent)] bg-[var(--canvas)] px-2.5 py-1.5 font-mono-code text-xs text-[var(--text)] outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!editStmtText.trim()}
+                        onClick={() => {
+                          if (editStmtText.trim() && onEditStatement) {
+                            onEditStatement(op.statementId, editStmtText.trim(), chapter);
+                            setEditingStmtId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingStmtId(null)}
+                        aria-label="Cancel statement edit"
+                        className="p-1 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-2 group">
+                      <div className="font-mono-code text-xs text-[var(--text)] min-w-0 flex-1 break-words pt-0.5">
+                        <ClickableFormulaText
+                          text={op.formulaText}
+                          entries={entries}
+                          kinds={kinds}
+                          onClickEntry={onPeekEntry}
+                        />
+                      </div>
+
+                      {(onEditStatement || onDeleteStatement) && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isDeletingThis ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeleteStatement?.(op.statementId);
+                                  setConfirmDeleteStmtId(null);
+                                }}
+                                className="rounded bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-rose-700 cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteStmtId(null)}
+                                className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--muted)] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {onEditStatement && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingStmtId(op.statementId);
+                                    setEditStmtText(op.formulaText);
+                                    setConfirmDeleteStmtId(null);
+                                  }}
+                                  aria-label={`Edit statement ${op.formulaText}`}
+                                  className="p-1 rounded text-[var(--muted)] hover:text-[var(--accent)] hover:bg-[var(--surface-2)] cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {onDeleteStatement && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteStmtId(op.statementId);
+                                    setEditingStmtId(null);
+                                  }}
+                                  aria-label={`Delete statement ${op.formulaText}`}
+                                  className="p-1 rounded text-[var(--muted)] hover:text-rose-600 hover:bg-[var(--surface-2)] cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>

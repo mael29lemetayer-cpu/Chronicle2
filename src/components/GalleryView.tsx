@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Clock,
   Crop,
   Download,
   ExternalLink,
   Grid2x2,
   Grid3x3,
+  ImageOff,
   Images,
   Map as MapIcon,
   Plus,
@@ -38,11 +41,16 @@ import {
   type GalleryImageItem,
   type GallerySortKey,
 } from '../utils/galleryEngine';
-import { getEntryNameAt } from '../engine/storyIndex';
+import { getEntryNameAt, getVisibleEntrySnapshots } from '../engine/storyIndex';
+import { normalizeName } from '../engine/normalize';
+import { EntryAvatar } from './KindIcon';
 import { ImageCropEditor } from './ImageCropEditor';
 import { ImageCropModal } from './ImageCropModal';
 import { SearchableOptionSelect } from './SearchablePickers';
-import { ModalSheet } from './UiPrimitives';
+import { EmptyState, ModalSheet, ProgressiveListFooter } from './UiPrimitives';
+import { StandardFilterBar } from './StandardFilterBar';
+import { sliceProgressiveList } from '../utils/listWindow';
+import { isLikelyImageFile } from '../utils/imageEditorMath';
 
 interface GalleryViewProps {
   story: Story;
@@ -493,6 +501,12 @@ export function GalleryView({
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<GallerySortKey>('newest');
   const [compact, setCompact] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(48);
+
+  useEffect(() => {
+    setVisibleLimit(48);
+  }, [story.id, category, kindId, search, sort, scopedEntryId]);
 
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [recropTarget, setRecropTarget] = useState<{
@@ -511,7 +525,10 @@ export function GalleryView({
   const [uploadRawBytes, setUploadRawBytes] = useState<number | undefined>(undefined);
   const [uploadCropped, setUploadCropped] = useState<CompressedImageResult | null>(null);
   const [uploadSaving, setUploadSaving] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadDragOver, setUploadDragOver] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadCameraRef = useRef<HTMLInputElement | null>(null);
 
   const entriesById = useMemo(
     () => new Map(entries.filter((e) => e.deletedAt === null).map((e) => [e.id, e])),
@@ -532,6 +549,35 @@ export function GalleryView({
       }),
     [story, index, entries, kinds, media, maps],
   );
+
+  const [showMissingPortraits, setShowMissingPortraits] = useState(false);
+
+  const missingPortraitSnapshots = useMemo(() => {
+    const activeMediaIds = new Set(
+      media.filter((m) => m.deletedAt === null).map((m) => m.id),
+    );
+    const visibleSnaps = getVisibleEntrySnapshots(index, entries, kinds, story.viewChapter);
+    const q = normalizeName(search);
+    return visibleSnaps
+      .filter((s) => !s.pictureId || !activeMediaIds.has(s.pictureId))
+      .filter((s) => kindId === 'all' || s.entry.kindId === kindId)
+      .filter(
+        (s) =>
+          !q ||
+          normalizeName(s.name).includes(q) ||
+          normalizeName(s.kind.name).includes(q),
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [media, index, entries, kinds, story.viewChapter, kindId, search]);
+
+  const totalMissingPortraitsCount = useMemo(() => {
+    const activeMediaIds = new Set(
+      media.filter((m) => m.deletedAt === null).map((m) => m.id),
+    );
+    return getVisibleEntrySnapshots(index, entries, kinds, story.viewChapter).filter(
+      (s) => !s.pictureId || !activeMediaIds.has(s.pictureId),
+    ).length;
+  }, [media, index, entries, kinds, story.viewChapter]);
 
   const filteredItems = useMemo(
     () =>
@@ -604,15 +650,80 @@ export function GalleryView({
     };
   }, [uploadCropped]);
 
-  const openUploadModal = () => {
-    setUploadTarget(scopedEntryId ?? (uploadTargetOptions[1]?.value || '__story_cover__'));
+  const acceptUploadFile = (file: File | null | undefined) => {
+    if (!file) return;
+    if (!isLikelyImageFile(file)) {
+      setUploadError('Please choose an image file (PNG, JPG, WebP, or GIF).');
+      return;
+    }
+    setUploadError(null);
+    const url = URL.createObjectURL(file);
+    setUploadRawUrl(url);
+    setUploadRawBytes(file.size);
+    setUploadCropped(null);
+    if (!uploadCaption && file.name) {
+      setUploadCaption(file.name.replace(/\.[^.]+$/, ''));
+    }
+  };
+
+  useEffect(() => {
+    if (!uploadOpen) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) {
+            e.preventDefault();
+            acceptUploadFile(f);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [uploadOpen]);
+
+  const handlePasteFromClipboard = async () => {
+    setUploadError(null);
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+        setUploadError('Clipboard paste unavailable — press Ctrl+V or use Choose Image.');
+        return;
+      }
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const ext = imgType.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
+          acceptUploadFile(new File([blob], `pasted_image.${ext}`, { type: imgType }));
+          return;
+        }
+      }
+      setUploadError('No image found in clipboard. Copy an image first, then click Paste.');
+    } catch {
+      setUploadError('Clipboard permission blocked — press Ctrl+V or tap Choose Image.');
+    }
+  };
+
+  const openUploadModalForEntry = (entryId?: string) => {
+    setUploadTarget(
+      entryId ?? scopedEntryId ?? (uploadTargetOptions[1]?.value || '__story_cover__'),
+    );
     setUploadChapter(String(story.viewChapter || story.readingChapter || 1));
     setUploadCaption('');
     setUploadRawUrl(null);
     setUploadRawBytes(undefined);
     setUploadCropped(null);
+    setUploadError(null);
+    setUploadDragOver(false);
     setUploadOpen(true);
   };
+
+  const openUploadModal = () => openUploadModalForEntry();
 
   const handleSaveUpload = async () => {
     if (!uploadCropped) return;
@@ -710,21 +821,24 @@ export function GalleryView({
         </div>
       )}
 
-      {/* Filter & Controls Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
+      {/* Standardized Filter & Controls Toolbar */}
+      <div className="space-y-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
         {/* Category Segmented Filter */}
         <div
-          className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--canvas)] p-1 border border-[var(--border)]"
+          className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--canvas)] p-1 border border-[var(--border)] w-fit"
           role="group"
           aria-label="Filter by image category"
         >
           {(['all', 'portrait', 'cover', 'map'] as GalleryCategory[]).map((cat) => {
-            const active = category === cat;
+            const active = !showMissingPortraits && category === cat;
             return (
               <button
                 key={cat}
                 type="button"
-                onClick={() => setCategory(cat)}
+                onClick={() => {
+                  setShowMissingPortraits(false);
+                  setCategory(cat);
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   active
                     ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs border border-[var(--border)]'
@@ -738,120 +852,227 @@ export function GalleryView({
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={() => setShowMissingPortraits(true)}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              showMissingPortraits
+                ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs border border-[var(--border)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <ImageOff className="w-3 h-3" />
+            <span>Missing Portraits</span>
+            <span className="font-mono-code tabular-nums text-[10.5px] opacity-70">
+              {totalMissingPortraitsCount}
+            </span>
+          </button>
         </div>
 
-        {/* Search + Kind + Sort + Density */}
-        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto sm:justify-end">
-          <div className="relative col-span-2 sm:w-48">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--ink-muted)]" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search gallery…"
-              aria-label="Search gallery images"
-              className="w-full rounded-lg border border-[var(--border)] bg-[var(--canvas)] pl-8 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] outline-none focus:border-[var(--accent)]"
-            />
-          </div>
+        <StandardFilterBar
+          search={search}
+          onSearchChange={setSearch}
+          searchPlaceholder={showMissingPortraits ? 'Search entries missing portraits…' : 'Search gallery…'}
+          searchAriaLabel="Search gallery images"
+          count={
+            showMissingPortraits
+              ? { shown: missingPortraitSnapshots.length, total: totalMissingPortraitsCount }
+              : { shown: filteredItems.length, total: gallery.visible.length }
+          }
+          activeFilterCount={kindId !== 'all' ? 1 : 0}
+          filtersOpen={filtersOpen}
+          onToggleFilters={() => setFiltersOpen((v) => !v)}
+          onResetFilters={() => {
+            setShowMissingPortraits(false);
+            setCategory('all');
+            setKindId('all');
+            setSearch('');
+            onClearScopedEntry();
+          }}
+          primaryControls={
+            <>
+              <select
+                aria-label="Sort gallery"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as GallerySortKey)}
+                className="rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)] cursor-pointer"
+              >
+                <option value="newest">Newest added</option>
+                <option value="chapter_desc">{story.vocabulary.unitSingular} (latest)</option>
+                <option value="chapter_asc">{story.vocabulary.unitSingular} (earliest)</option>
+                <option value="name_asc">Name (A–Z)</option>
+              </select>
 
-          <div className="w-full sm:w-36">
-            <SearchableOptionSelect
-              value={kindId}
-              options={kindOptions}
-              onChange={(next) => setKindId(next || 'all')}
-              allowClear={kindId !== 'all'}
-              placeholder="All Kinds"
-              ariaLabel="Filter gallery by kind"
-            />
-          </div>
-
-          <div className="flex items-center gap-1.5 w-full sm:w-auto">
-            <select
-              aria-label="Sort gallery"
-              value={sort}
-              onChange={(e) => setSort(e.target.value as GallerySortKey)}
-              className="flex-1 sm:flex-initial min-w-0 rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)] cursor-pointer"
-            >
-              <option value="newest">Newest added</option>
-              <option value="chapter_desc">{story.vocabulary.unitSingular} (latest)</option>
-              <option value="chapter_asc">{story.vocabulary.unitSingular} (earliest)</option>
-              <option value="name_asc">Name (A–Z)</option>
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setCompact((v) => !v)}
-              aria-label={compact ? 'Switch to comfortable grid' : 'Switch to compact grid'}
-              title={compact ? 'Comfortable grid' : 'Compact grid'}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--canvas)] text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer shrink-0"
-            >
-              {compact ? <Grid2x2 className="w-4 h-4" /> : <Grid3x3 className="w-4 h-4" />}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Gallery Grid or Empty State */}
-      {filteredItems.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-6 py-14 text-center space-y-3">
-          <Images className="w-9 h-9 mx-auto text-[var(--ink-muted)] opacity-50" />
-          <div className="text-base font-semibold text-[var(--ink)]">
-            {gallery.visible.length === 0
-              ? 'Your story gallery is empty'
-              : 'No images match your current filters'}
-          </div>
-          <p className="text-xs text-[var(--ink-muted)] max-w-md mx-auto">
-            {gallery.visible.length === 0
-              ? 'Every portrait, story cover banner, and Atlas map you upload automatically gathers here, strictly filtered to your current chapter.'
-              : 'Try clearing your search or switching back to All categories.'}
-          </p>
-          <div className="flex items-center justify-center gap-2 pt-1">
-            {gallery.visible.length > 0 && (
               <button
                 type="button"
-                onClick={() => {
-                  setCategory('all');
-                  setKindId('all');
-                  setSearch('');
-                  onClearScopedEntry();
-                }}
-                className="rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                onClick={() => setCompact((v) => !v)}
+                aria-label={compact ? 'Switch to comfortable grid' : 'Switch to compact grid'}
+                title={compact ? 'Comfortable grid' : 'Compact grid'}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--canvas)] text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer shrink-0"
               >
-                Reset Filters
+                {compact ? <Grid2x2 className="w-4 h-4" /> : <Grid3x3 className="w-4 h-4" />}
               </button>
-            )}
-            <button
-              type="button"
-              onClick={openUploadModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Upload Image
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div
-          className={
-            compact
-              ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 items-start'
-              : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 items-start'
+            </>
           }
-        >
-          {filteredItems.map((item) => (
-            <GalleryCard
-              key={item.id}
-              item={item}
-              story={story}
-              compact={compact}
-              onInspect={() => setLightboxId(item.id)}
-              onOpenEntry={onOpenEntry}
-              onOpenChapter={onOpenChapter}
-              onOpenAtlasMap={onOpenAtlasMap}
-              onRecrop={(src) => setRecropTarget({ item, src })}
-            />
-          ))}
-        </div>
+          drawerContent={
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="w-full sm:w-44">
+                <SearchableOptionSelect
+                  value={kindId}
+                  options={kindOptions}
+                  onChange={(next) => setKindId(next || 'all')}
+                  allowClear={kindId !== 'all'}
+                  placeholder="All Kinds"
+                  ariaLabel="Filter gallery by kind"
+                />
+              </div>
+            </div>
+          }
+        />
+      </div>
+
+      {/* Missing Portraits Radar OR Gallery Grid / Empty State */}
+      {showMissingPortraits ? (
+        missingPortraitSnapshots.length === 0 ? (
+          <EmptyState
+            icon={<Camera className="w-5 h-5" />}
+            title={
+              totalMissingPortraitsCount === 0
+                ? 'Every visible entry has a portrait'
+                : 'No missing-portrait entries match your filter'
+            }
+            description={
+              totalMissingPortraitsCount === 0
+                ? `All entries introduced up to ${formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)} have portraits.`
+                : 'Try clearing your search or switching Kind filters.'
+            }
+          />
+        ) : (
+          (() => {
+            const page = sliceProgressiveList(missingPortraitSnapshots, visibleLimit, 48);
+            return (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {page.items.map((snap) => (
+                    <div
+                      key={snap.entry.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenEntry(snap.entry.id)}
+                        className="flex items-center gap-2.5 min-w-0 text-left hover:text-[var(--accent)] cursor-pointer"
+                      >
+                        <EntryAvatar name={snap.name} kind={snap.kind} mediaItem={null} size="sm" />
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-[var(--ink)] truncate">{snap.name}</div>
+                          <div className="text-[11px] text-[var(--ink-muted)] font-mono-code tabular-nums">
+                            {snap.kind.name} · {formatUnitLabel(story.vocabulary.unitShort, snap.firstSeen)}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openUploadModalForEntry(snap.entry.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        Add Portrait
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <ProgressiveListFooter
+                  shownCount={page.shownCount}
+                  totalCount={page.totalCount}
+                  remainingCount={page.remainingCount}
+                  nextStepCount={page.nextStepCount}
+                  onShowMore={() => setVisibleLimit((n) => n + 48)}
+                  onShowAll={() => setVisibleLimit(page.totalCount)}
+                  itemLabel="entries"
+                />
+              </>
+            );
+          })()
+        )
+      ) : filteredItems.length === 0 ? (
+        <EmptyState
+          icon={<Images className="w-5 h-5" />}
+          title={
+            gallery.visible.length === 0
+              ? 'Your story gallery is empty'
+              : 'No images match your current filters'
+          }
+          description={
+            gallery.visible.length === 0
+              ? 'Every portrait, story cover banner, and Atlas map you upload automatically gathers here, strictly filtered to your current chapter.'
+              : 'Try clearing your search or switching back to All categories.'
+          }
+          action={
+            <div className="flex items-center justify-center gap-2">
+              {gallery.visible.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategory('all');
+                    setKindId('all');
+                    setSearch('');
+                    onClearScopedEntry();
+                  }}
+                  className="rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openUploadModal}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Upload Image
+              </button>
+            </div>
+          }
+        />
+      ) : (
+        (() => {
+          const page = sliceProgressiveList(filteredItems, visibleLimit, 48);
+          return (
+            <>
+              <div
+                className={
+                  compact
+                    ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 items-start'
+                    : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 items-start'
+                }
+              >
+                {page.items.map((item) => (
+                  <GalleryCard
+                    key={item.id}
+                    item={item}
+                    story={story}
+                    compact={compact}
+                    onInspect={() => setLightboxId(item.id)}
+                    onOpenEntry={onOpenEntry}
+                    onOpenChapter={onOpenChapter}
+                    onOpenAtlasMap={onOpenAtlasMap}
+                    onRecrop={(src) => setRecropTarget({ item, src })}
+                  />
+                ))}
+              </div>
+              <ProgressiveListFooter
+                shownCount={page.shownCount}
+                totalCount={page.totalCount}
+                remainingCount={page.remainingCount}
+                nextStepCount={page.nextStepCount}
+                onShowMore={() => setVisibleLimit((n) => n + 48)}
+                onShowAll={() => setVisibleLimit(page.totalCount)}
+                itemLabel="images"
+              />
+            </>
+          );
+        })()
       )}
 
       {/* Full-screen Lightbox */}
@@ -937,13 +1158,18 @@ export function GalleryView({
             data-testid="gallery-upload-input"
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (!f) return;
-              const url = URL.createObjectURL(f);
-              setUploadRawUrl(url);
-              setUploadRawBytes(f.size);
-              setUploadCropped(null);
-              if (!uploadCaption) setUploadCaption(f.name.replace(/\.[^.]+$/, ''));
+              acceptUploadFile(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={uploadCameraRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => {
+              acceptUploadFile(e.target.files?.[0]);
               e.target.value = '';
             }}
           />
@@ -1027,19 +1253,63 @@ export function GalleryView({
               />
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--canvas)] p-6 text-center space-y-2.5">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setUploadDragOver(true);
+              }}
+              onDragLeave={() => setUploadDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setUploadDragOver(false);
+                acceptUploadFile(e.dataTransfer.files?.[0]);
+              }}
+              className={`rounded-xl border border-dashed p-6 text-center space-y-3 transition-colors ${
+                uploadDragOver
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]/40'
+                  : 'border-[var(--border-strong)] bg-[var(--canvas)]'
+              }`}
+            >
               <Upload className="w-7 h-7 mx-auto text-[var(--accent)]" />
-              <div className="text-xs font-semibold text-[var(--ink)]">
-                Pick an image to crop, filter & add to your Gallery
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-[var(--ink)]">
+                  Pick, drop, or paste an image to crop & add to your Gallery
+                </div>
+                <div className="text-[11px] text-[var(--ink-muted)]">
+                  Supports PNG, JPG, WebP, or clipboard screenshots (Ctrl+V)
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => uploadInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                Choose Image
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => uploadInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Choose Image
+                </button>
+                <button
+                  type="button"
+                  onClick={() => uploadCameraRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Camera
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePasteFromClipboard()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  Paste
+                </button>
+              </div>
+            </div>
+          )}
+          {uploadError && (
+            <div className="rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              {uploadError}
             </div>
           )}
         </div>

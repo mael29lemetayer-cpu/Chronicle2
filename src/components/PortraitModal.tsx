@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Check,
+  ClipboardPaste,
   Clock,
   Crop,
   Crosshair,
@@ -26,6 +27,7 @@ import { formatBytes, type CompressedImageResult } from '../data/mediaStore';
 import { useMediaUrl } from '../hooks/useMediaUrl';
 import { ImageCropEditor } from './ImageCropEditor';
 import { ModalSheet } from './UiPrimitives';
+import { isLikelyImageFile } from '../utils/imageEditorMath';
 
 export interface SavePortraitPayload {
   /** Present when uploading or re-cropping an image (creates a new portrait record or replaces existing) */
@@ -134,6 +136,9 @@ export function PortraitModal({
   onOpenFullGallery,
 }: PortraitModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const prevEntryIdRef = useRef<string | null>(null);
 
   // Chronological order (Ch 0 -> Ch 1 -> Ch 50 ...)
   const sortedMedia = useMemo(
@@ -168,9 +173,18 @@ export function PortraitModal({
   const [focalX, setFocalX] = useState(50);
   const [focalY, setFocalY] = useState(40);
 
-  // Sync modal state on open
+  // Sync modal state ONLY when transitioning closed -> open or switching entries.
+  // Never wipe rawCropSource/compressed when parent re-renders (e.g. Android file picker resume or autosave)!
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current || prevEntryIdRef.current !== entry.id;
+    wasOpenRef.current = true;
+    prevEntryIdRef.current = entry.id;
+    if (!justOpened) return;
+
     setError(null);
     setRawCropSource(null);
     setCompressed(null);
@@ -195,7 +209,7 @@ export function PortraitModal({
       setFocalX(50);
       setFocalY(40);
     }
-  }, [open, initialSelectedMediaId, activeMediaId, initialTab, sortedMedia, defaultChapter]);
+  }, [open, entry.id, initialSelectedMediaId, activeMediaId, initialTab, sortedMedia, defaultChapter]);
 
   // Clean up temporary ObjectURLs
   useEffect(() => {
@@ -235,7 +249,7 @@ export function PortraitModal({
   };
 
   const handleFile = (file: File) => {
-    if (!file.type.startsWith('image/')) {
+    if (!isLikelyImageFile(file)) {
       setError('Please pick an image file (PNG, JPEG, WebP, GIF, AVIF).');
       return;
     }
@@ -255,6 +269,50 @@ export function PortraitModal({
     setFocalX(50);
     setFocalY(40);
     setActiveTab('upload');
+  };
+
+  // Support Ctrl+V / Cmd+V pasting screenshots directly into Portrait Modal
+  useEffect(() => {
+    if (!open) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) {
+            e.preventDefault();
+            handleFile(f);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
+
+  const handlePasteFromClipboard = async () => {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+        setError('Press Ctrl+V (or Cmd+V) to paste an image directly from your clipboard.');
+        return;
+      }
+      const clipItems = await navigator.clipboard.read();
+      for (const item of clipItems) {
+        const imageType = item.types.find((t) => t.startsWith('image/'));
+        if (imageType) {
+          const blob = await item.getType(imageType);
+          const ext = imageType.split('/')[1] || 'png';
+          handleFile(new File([blob], `pasted_portrait.${ext}`, { type: imageType }));
+          return;
+        }
+      }
+      setError('No image found in your clipboard. Copy a manga panel or screenshot first.');
+    } catch {
+      setError('Clipboard access was blocked—try pressing Ctrl+V directly inside this window.');
+    }
   };
 
   const handleOpenRecropExisting = () => {
@@ -456,6 +514,19 @@ export function PortraitModal({
             e.target.value = '';
           }}
         />
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          data-testid="portrait-camera-input"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) handleFile(f);
+            e.target.value = '';
+          }}
+        />
 
         {error && (
           <div className="rounded-lg border border-red-400/60 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
@@ -487,7 +558,7 @@ export function PortraitModal({
               />
             ) : (
               <>
-                {/* Drop / File Picker Zone */}
+                {/* Drop / File Picker / Paste / Camera Zone */}
                 <div
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
@@ -504,26 +575,46 @@ export function PortraitModal({
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-[var(--ink)]">
                         {sortedMedia.length > 0
-                          ? 'Upload & crop a new portrait update'
-                          : 'Upload & crop a portrait image'}
+                          ? 'Upload, paste, or capture a portrait update'
+                          : 'Upload, paste, or capture a portrait'}
                       </div>
                       <div className="text-[11px] text-[var(--ink-muted)]">
-                        Includes crop, rotate, straighten & manga tone tools · older portraits stay in Gallery
+                        Crop, rotate, straighten &amp; manga tone tools · paste with Ctrl+V · older portraits stay in Gallery
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {sortedMedia.length > 0 ? (
-                      <Plus className="w-3.5 h-3.5" />
-                    ) : (
-                      <Upload className="w-3.5 h-3.5" />
-                    )}
-                    {sortedMedia.length > 0 ? 'New Portrait' : 'Choose Image'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteFromClipboard()}
+                      title="Paste image from clipboard (Ctrl+V)"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] whitespace-nowrap cursor-pointer"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+                      Paste
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cameraInputRef.current?.click()}
+                      title="Snap photo with device camera"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] whitespace-nowrap cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+                      Camera
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {sortedMedia.length > 0 ? (
+                        <Plus className="w-3.5 h-3.5" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      {sortedMedia.length > 0 ? 'New Portrait' : 'Choose Image'}
+                    </button>
+                  </div>
                 </div>
 
                 {compressed && (

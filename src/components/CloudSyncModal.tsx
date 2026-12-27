@@ -15,18 +15,14 @@ import {
   GitBranch,
   GitMerge,
   HardDrive,
-  Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
   LogOut,
   RefreshCw,
-  ShieldCheck,
-  Smartphone,
   Trash2,
 } from 'lucide-react';
 import { ModalSheet } from './UiPrimitives';
-import { FIREBASE_CONSOLE_UPGRADE_URL } from '../firebase';
 import { formatBytes } from '../data/mediaStore';
 import type { DriveSyncProgress } from '../data/driveMediaSync';
 import type { DriveMediaFileMeta } from '../utils/driveMediaHelpers';
@@ -59,6 +55,7 @@ export interface DriveMediaSyncUiState {
   orphans: DriveMediaFileMeta[];
   errorMessage: string | null;
   onConnect: () => void;
+  onDisconnect?: () => void;
   onSyncNow: () => void;
   onConfirmDeleteOrphans: () => void;
 }
@@ -99,21 +96,15 @@ export interface CloudSyncModalProps {
   onClose: () => void;
   user: User | null;
   authReady: boolean;
-  syncState: CloudSyncState;
-  autoSync: boolean;
-  onToggleAutoSync: (next: boolean) => void;
-  lastSyncedAt: number | null;
-  cloudStoryCount: number;
-  errorMessage: string | null;
-  quotaExceeded: boolean;
-  conflictInfo: CloudSyncConflictInfo | null;
-  onSignIn: () => void;
-  onSignOut: () => void;
-  onPushNow: () => void;
-  onPullNow: () => void;
-  onMergeBoth: () => void;
   driveSync?: DriveMediaSyncUiState;
   githubVault?: GitHubVaultUiState;
+  duplicateStoryCount?: number;
+  binnedStoryCount?: number;
+  binRetentionDays?: number;
+  onDeduplicateAndSync?: () => void;
+  onSyncAllConnected?: () => void;
+  onPullAllConnected?: () => void;
+  onOpenStoryBin?: () => void;
 }
 
 function formatRelativeTime(ts: number | null): string {
@@ -158,21 +149,24 @@ function GoogleLogoSvg() {
 
 function formatDriveProgressLabel(progress: DriveSyncProgress | null): string {
   if (!progress) return 'Syncing images…';
-  if (progress.phase === 'listing') return 'Checking Google Drive folder…';
+  if (progress.phase === 'listing') return 'Checking Google Drive…';
   if (progress.phase === 'uploading') {
     return `Uploading images (${progress.completed}/${progress.total})…`;
   }
   if (progress.phase === 'downloading') {
     return `Downloading images (${progress.completed}/${progress.total})…`;
   }
-  return `Removing unused files (${progress.completed}/${progress.total})…`;
+  return `Removing unused images (${progress.completed}/${progress.total})…`;
 }
 
 function formatGitHubProgressLabel(progress: GitHubVaultProgress | null): string {
-  if (!progress) return 'Syncing vault…';
-  if (progress.phase === 'checking') return 'Checking GitHub vault…';
+  if (!progress) return 'Syncing stories…';
+  if (progress.phase === 'checking') return 'Checking GitHub Vault…';
   if (progress.phase === 'uploading_stories') {
     return `Uploading stories (${progress.completed}/${progress.total})…`;
+  }
+  if (progress.phase === 'deleting_stories') {
+    return `Removing deleted stories (${progress.completed}/${progress.total})…`;
   }
   if (progress.phase === 'downloading_stories') {
     return `Downloading stories (${progress.completed}/${progress.total})…`;
@@ -188,42 +182,55 @@ export function CloudSyncModal({
   onClose,
   user,
   authReady,
-  syncState,
-  autoSync,
-  onToggleAutoSync,
-  lastSyncedAt,
-  cloudStoryCount,
-  errorMessage,
-  quotaExceeded,
-  conflictInfo,
-  onSignIn,
-  onSignOut,
-  onPushNow,
-  onPullNow,
-  onMergeBoth,
   driveSync,
   githubVault,
+  duplicateStoryCount = 0,
+  binnedStoryCount = 0,
+  binRetentionDays = 30,
+  onDeduplicateAndSync,
+  onSyncAllConnected,
+  onPullAllConnected,
+  onOpenStoryBin,
 }: CloudSyncModalProps) {
-  const isBusy = syncState === 'syncing' || syncState === 'checking';
+  const ghConnected = Boolean(githubVault?.connected);
+  const driveConnected = Boolean(driveSync?.connected);
+  const anyConnected = ghConnected || driveConnected;
+
   const ghBusy =
     githubVault?.syncState === 'syncing' || githubVault?.syncState === 'checking';
-  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'github' | 'google'>(() => {
-    if (githubVault?.connected) return 'github';
-    if (user) return 'google';
-    return 'github';
-  });
+  const driveBusy = Boolean(driveSync?.syncing);
+  const anyBusy = ghBusy || driveBusy;
 
-  // Local setup form state for connecting a Private GitHub Vault
+  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
+
+  // Local setup form state for connecting Private GitHub Vault (Stories)
   const [repoInput, setRepoInput] = useState('');
   const [branchInput, setBranchInput] = useState('main');
   const [tokenInput, setTokenInput] = useState('');
   const [showToken, setShowToken] = useState(false);
-  const [syncImagesOnConnect, setSyncImagesOnConnect] = useState(true);
   const [guideOpen, setGuideOpen] = useState(false);
   const [localFormError, setLocalFormError] = useState<string | null>(null);
 
   const orphanTotalBytes = (driveSync?.orphans ?? []).reduce((sum, f) => sum + (f.size || 0), 0);
+
+  const latestSyncTs = Math.max(
+    githubVault?.lastSyncedAt ?? 0,
+    driveSync?.lastSyncedAt ?? 0,
+  ) || null;
+
+  const activeProgress = ghBusy && githubVault?.progress
+    ? {
+        label: formatGitHubProgressLabel(githubVault.progress),
+        completed: githubVault.progress.completed,
+        total: githubVault.progress.total,
+      }
+    : driveBusy && driveSync?.progress
+      ? {
+          label: formatDriveProgressLabel(driveSync.progress),
+          completed: driveSync.progress.completed,
+          total: driveSync.progress.total,
+        }
+      : null;
 
   const handleGitHubConnectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -231,12 +238,16 @@ export function CloudSyncModal({
     setLocalFormError(null);
     const parsed = parseGitHubRepoInput(repoInput);
     if (!parsed) {
-      setLocalFormError('Enter your repository as owner/repo (e.g. alex/chronicle-vault) or a full GitHub URL.');
+      setLocalFormError(
+        'Enter your repository as owner/repo (e.g. alex/chronicle-vault) or a full GitHub URL.',
+      );
       return;
     }
     const trimmedToken = tokenInput.trim();
     if (trimmedToken.length < 10) {
-      setLocalFormError('Paste a valid GitHub Personal Access Token with Contents: Read and write.');
+      setLocalFormError(
+        'Paste a valid GitHub Fine-Grained Token with Contents: Read and write.',
+      );
       return;
     }
     const ok = await githubVault.onConnect({
@@ -244,7 +255,8 @@ export function CloudSyncModal({
       branch: branchInput.trim() || 'main',
       token: trimmedToken,
       autoSync: true,
-      syncImages: syncImagesOnConnect,
+      // Default to stories-only on GitHub so full-quality images live in Google Drive
+      syncImages: false,
     });
     if (ok) {
       setTokenInput('');
@@ -259,420 +271,388 @@ export function CloudSyncModal({
         setConfirmCleanupOpen(false);
         onClose();
       }}
-      title="Cloud Sync"
+      title="Sync"
       icon={<Cloud className="h-4 w-4 text-[var(--accent)]" />}
       maxWidthClass="max-w-md"
     >
-      <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-4 space-y-4">
-        {/* Sync Provider Switcher */}
-        {githubVault && (
-          <div
-            role="tablist"
-            aria-label="Sync method"
-            className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border)] bg-[var(--canvas)] p-1"
-          >
+      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+        {/* Duplicate Story Cleanup Alert */}
+        {duplicateStoryCount > 0 && onDeduplicateAndSync && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2.5">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-xs font-semibold text-[var(--ink)]">
+                  {duplicateStoryCount} duplicate{' '}
+                  {duplicateStoryCount === 1 ? 'story' : 'stories'} found
+                </div>
+                <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                  Keep the richest copy of each story and remove the extra files from GitHub.
+                </p>
+              </div>
+            </div>
             <button
               type="button"
-              role="tab"
-              aria-selected={activeTab === 'github'}
-              onClick={() => setActiveTab('github')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                activeTab === 'github'
-                  ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs border border-[var(--border)]'
-                  : 'text-[var(--ink-muted)] hover:text-[var(--ink)] border border-transparent'
-              }`}
+              disabled={anyBusy}
+              onClick={onDeduplicateAndSync}
+              className="chronicle-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
             >
-              <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-              <span className="truncate">GitHub Vault</span>
-              {githubVault.connected && (
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'google'}
-              onClick={() => setActiveTab('google')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                activeTab === 'google'
-                  ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs border border-[var(--border)]'
-                  : 'text-[var(--ink-muted)] hover:text-[var(--ink)] border border-transparent'
-              }`}
-            >
-              <Cloud className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-              <span className="truncate">Google &amp; Drive</span>
-              {user && (
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
-              )}
+              <GitMerge className="h-3.5 w-3.5" />
+              Clean Up Duplicates
             </button>
           </div>
         )}
 
-        {/* TAB 1: Private GitHub Vault (Android APK + PC Browser) */}
-        {githubVault && activeTab === 'github' ? (
-          !githubVault.connected ? (
-            <form onSubmit={(e) => void handleGitHubConnectSubmit(e)} className="space-y-3.5">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--canvas)]/70 p-3.5 space-y-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
-                  <Smartphone className="h-4 w-4 text-[var(--accent)] shrink-0" />
-                  Free APK ↔ PC sync via your private GitHub repo
-                </div>
-                <p className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed">
-                  Sync stories, layouts, portraits, and maps directly between the Chronicle Android
-                  APK and your PC browser—100% free, no credit card, no OAuth popups, and never
-                  pauses for inactivity.
-                </p>
-                <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] pt-0.5">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
-                  Token stays on this device only · Private repo you own
-                </div>
-              </div>
+        {/* Primary One-Button Sync Bar (shown as soon as either GitHub or Drive is connected) */}
+        {anyConnected && (
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={anyBusy}
+                onClick={() => {
+                  if (onSyncAllConnected) {
+                    onSyncAllConnected();
+                  } else if (ghConnected) {
+                    githubVault?.onPushNow();
+                  } else if (driveConnected) {
+                    driveSync?.onSyncNow();
+                  }
+                }}
+                className="chronicle-tactile flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${anyBusy ? 'animate-spin' : ''}`} />
+                {anyBusy ? 'Syncing…' : 'Sync Now'}
+              </button>
 
-              {/* Collapsible 3-step setup guide */}
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+              {onPullAllConnected && (
                 <button
                   type="button"
-                  onClick={() => setGuideOpen((v) => !v)}
-                  className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--canvas)]/60 transition-colors cursor-pointer"
+                  disabled={anyBusy}
+                  onClick={onPullAllConnected}
+                  title="Pull latest stories from GitHub and images from Google Drive"
+                  className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <span>First time? 2-minute free setup guide</span>
-                  {guideOpen ? (
-                    <ChevronUp className="h-4 w-4 text-[var(--ink-muted)] shrink-0" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-[var(--ink-muted)] shrink-0" />
-                  )}
+                  <CloudDownload className="h-3.5 w-3.5" />
+                  Pull
                 </button>
-                {guideOpen && (
-                  <ol className="px-3.5 pb-3.5 pt-1 space-y-2 text-[11px] text-[var(--ink-muted)] leading-relaxed border-t border-[var(--border)]/70 list-decimal list-inside">
-                    <li>
-                      Create a <strong className="text-[var(--ink)]">Private</strong> repo on GitHub
-                      (check <em>Add a README file</em>).{' '}
-                      <a
-                        href="https://github.com/new"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] underline"
-                      >
-                        New repo
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    </li>
-                    <li>
-                      Create a <strong className="text-[var(--ink)]">Fine-grained token</strong>{' '}
-                      scoped only to that repo with{' '}
-                      <strong className="text-[var(--ink)]">Contents: Read and write</strong>.{' '}
-                      <a
-                        href="https://github.com/settings/personal-access-tokens/new"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] underline"
-                      >
-                        New token
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    </li>
-                    <li>
-                      Enter the same repo &amp; token below on both your Android APK and PC browser.
-                    </li>
-                  </ol>
-                )}
-              </div>
-
-              {/* Repo & Branch inputs */}
-              <div className="space-y-2.5">
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label
-                      htmlFor="gh-vault-repo"
-                      className="block text-[11px] font-semibold text-[var(--ink)]"
-                    >
-                      Private Repository
-                    </label>
-                    <span className="text-[10.5px] text-[var(--ink-muted)]">
-                      Stores data in <code className="font-mono-code">chronicle/</code> (skips APK builds)
-                    </span>
-                  </div>
-                  <input
-                    id="gh-vault-repo"
-                    type="text"
-                    value={repoInput}
-                    onChange={(e) => {
-                      setRepoInput(e.target.value);
-                      if (localFormError) setLocalFormError(null);
-                    }}
-                    placeholder="username/chronicle-vault"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label
-                      htmlFor="gh-vault-token"
-                      className="block text-[11px] font-semibold text-[var(--ink)]"
-                    >
-                      Fine-Grained Access Token
-                    </label>
-                    <a
-                      href="https://github.com/settings/personal-access-tokens/new"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--accent)] hover:underline"
-                    >
-                      Get token on GitHub
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </div>
-                  <div className="relative">
-                    <KeyRound className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                    <input
-                      id="gh-vault-token"
-                      type={showToken ? 'text' : 'password'}
-                      value={tokenInput}
-                      onChange={(e) => {
-                        setTokenInput(e.target.value);
-                        if (localFormError) setLocalFormError(null);
-                      }}
-                      placeholder="github_pat_..."
-                      autoComplete="off"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck={false}
-                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] pl-8 pr-9 py-2 text-xs font-mono-code text-[var(--ink)] placeholder:text-[var(--ink-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowToken((v) => !v)}
-                      aria-label={showToken ? 'Hide token' : 'Show token'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer p-0.5"
-                    >
-                      {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5 items-end">
-                  <div>
-                    <label
-                      htmlFor="gh-vault-branch"
-                      className="block text-[11px] font-semibold text-[var(--ink)] mb-1"
-                    >
-                      Branch
-                    </label>
-                    <input
-                      id="gh-vault-branch"
-                      type="text"
-                      value={branchInput}
-                      onChange={(e) => setBranchInput(e.target.value)}
-                      placeholder="main"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck={false}
-                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
-                    />
-                  </div>
-                  <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 px-3 py-2 cursor-pointer">
-                    <span className="text-[11px] font-medium text-[var(--ink)] truncate">
-                      Sync images
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={syncImagesOnConnect}
-                      onChange={(e) => setSyncImagesOnConnect(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer shrink-0"
-                    />
-                  </label>
-                </div>
-              </div>
-
-              {(localFormError || githubVault.errorMessage) && (
-                <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-[var(--danger)] flex items-start gap-2">
-                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{localFormError || githubVault.errorMessage}</span>
-                </div>
               )}
+            </div>
 
-              <button
-                type="submit"
-                disabled={ghBusy}
-                className="chronicle-tactile w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors cursor-pointer"
-              >
-                {ghBusy ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Connecting Vault…
-                  </>
+            {/* Clean unboxed summary metadata */}
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-[var(--ink-muted)] tabular-nums">
+              <div className="flex items-center gap-1.5">
+                {anyBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)] shrink-0" />
+                ) : githubVault?.syncState === 'error' || driveSync?.errorMessage ? (
+                  <CloudOff className="h-3 w-3 text-[var(--danger)] shrink-0" />
                 ) : (
-                  <>
-                    <Lock className="h-3.5 w-3.5" />
-                    Connect &amp; Sync Vault
-                  </>
+                  <Check className="h-3 w-3 text-[var(--success)] shrink-0" />
                 )}
-              </button>
-            </form>
-          ) : (
-            <div className="space-y-3.5">
-              {/* Connected Repo Card */}
-              <div className="flex items-center justify-between gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/70 p-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-                    <Lock className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--ink)] truncate">
-                      {githubVault.repoLabel}
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] truncate">
-                      <GitBranch className="h-3 w-3 shrink-0" />
-                      <span className="truncate">{githubVault.branch}</span>
-                    </div>
-                  </div>
-                </div>
+                <span>
+                  {ghConnected
+                    ? `${githubVault?.storyCount ?? 0} ${
+                        (githubVault?.storyCount ?? 0) === 1 ? 'story' : 'stories'
+                      } on GitHub`
+                    : 'Stories local only'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {driveConnected
+                    ? `${driveSync?.remoteCount ?? 0} ${
+                        (driveSync?.remoteCount ?? 0) === 1 ? 'image' : 'images'
+                      } on Drive`
+                    : githubVault?.syncImages && ghConnected
+                      ? `${githubVault.mediaCount} imgs on GitHub`
+                      : 'Images local only'}
+                </span>
+              </div>
+              <span>{formatRelativeTime(latestSyncTs)}</span>
+            </div>
 
+            {activeProgress && (
+              <div className="space-y-1 pt-0.5">
+                <div className="text-[11px] font-medium text-[var(--accent)]">
+                  {activeProgress.label}
+                </div>
+                {activeProgress.total > 0 && (
+                  <div className="h-1.5 w-full rounded-full bg-[var(--border)] overflow-hidden">
+                    <div
+                      className="h-full bg-[var(--accent)] transition-all duration-200"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((activeProgress.completed / activeProgress.total) * 100),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* First-time GitHub Vault Conflict Prompt */}
+        {githubVault?.connected &&
+          githubVault.syncState === 'needs_choice' &&
+          githubVault.conflictInfo && (
+            <div className="rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)] p-3.5 space-y-2.5">
+              <div className="text-xs font-semibold text-[var(--ink)]">
+                Vault backup found ({githubVault.conflictInfo.cloudStoryCount}{' '}
+                {githubVault.conflictInfo.cloudStoryCount === 1 ? 'story' : 'stories'})
+              </div>
+              <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                Your GitHub vault already has stories (updated{' '}
+                {formatRelativeTime(githubVault.conflictInfo.cloudUpdatedAtMs)}). Choose how to
+                sync first:
+              </p>
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  disabled={ghBusy}
+                  onClick={githubVault.onMergeBoth}
+                  className="chronicle-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                >
+                  <GitMerge className="h-3.5 w-3.5" />
+                  Merge Both (Keep Vault + Local Stories)
+                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={ghBusy}
+                    onClick={githubVault.onPullNow}
+                    className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <CloudDownload className="h-3.5 w-3.5" />
+                    Load Vault
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ghBusy}
+                    onClick={githubVault.onPushNow}
+                    className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <CloudUpload className="h-3.5 w-3.5" />
+                    Upload Local
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* SECTION 1: Stories — GitHub Vault */}
+        {githubVault && (
+          <section
+            className={`${anyConnected ? 'border-t border-[var(--border)] pt-4' : ''} space-y-3`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <GitBranch className="h-4 w-4 text-[var(--accent)] shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-xs font-semibold text-[var(--ink)]">
+                    Stories — GitHub Vault
+                  </h3>
+                  <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                    {ghConnected
+                      ? `${githubVault.repoLabel} · ${githubVault.branch}`
+                      : 'Free APK ↔ PC sync via your private repository'}
+                  </p>
+                </div>
+              </div>
+
+              {ghConnected && (
                 <button
                   type="button"
                   onClick={githubVault.onDisconnect}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors cursor-pointer shrink-0"
                 >
                   <LogOut className="h-3 w-3" />
                   Disconnect
                 </button>
-              </div>
-
-              {/* First-time conflict banner */}
-              {githubVault.syncState === 'needs_choice' && githubVault.conflictInfo && (
-                <div className="rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)] p-3.5 space-y-2.5">
-                  <div className="text-xs font-semibold text-[var(--ink)]">
-                    Vault backup found ({githubVault.conflictInfo.cloudStoryCount}{' '}
-                    {githubVault.conflictInfo.cloudStoryCount === 1 ? 'story' : 'stories'})
-                  </div>
-                  <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                    Your GitHub vault already has stories (updated{' '}
-                    {formatRelativeTime(githubVault.conflictInfo.cloudUpdatedAtMs)}). Choose how to
-                    sync first:
-                  </p>
-                  <div className="space-y-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={ghBusy}
-                      onClick={githubVault.onMergeBoth}
-                      className="chronicle-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
-                    >
-                      <GitMerge className="h-3.5 w-3.5" />
-                      Merge Both (Keep Vault + Local Stories)
-                    </button>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        disabled={ghBusy}
-                        onClick={githubVault.onPullNow}
-                        className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                      >
-                        <CloudDownload className="h-3.5 w-3.5" />
-                        Load Vault Only
-                      </button>
-                      <button
-                        type="button"
-                        disabled={ghBusy}
-                        onClick={githubVault.onPushNow}
-                        className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                      >
-                        <CloudUpload className="h-3.5 w-3.5" />
-                        Upload This Device
-                      </button>
-                    </div>
-                  </div>
-                </div>
               )}
+            </div>
 
-              {/* Status Summary */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                  <div className="text-[10.5px] font-medium text-[var(--ink-muted)]">
-                    Vault Status
-                  </div>
-                  <div className="mt-1 flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
-                    {ghBusy ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                        Syncing…
-                      </>
-                    ) : githubVault.syncState === 'synced' ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                        Up to date
-                      </>
-                    ) : githubVault.syncState === 'error' ? (
-                      <>
-                        <CloudOff className="h-3.5 w-3.5 text-[var(--danger)]" />
-                        Sync issue
-                      </>
+            {!ghConnected ? (
+              <form onSubmit={(e) => void handleGitHubConnectSubmit(e)} className="space-y-3">
+                {/* Collapsible 2-minute setup guide */}
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setGuideOpen((v) => !v)}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--canvas)] transition-colors cursor-pointer"
+                  >
+                    <span>First time? 2-minute free GitHub setup</span>
+                    {guideOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
                     ) : (
-                      <>
-                        <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        Ready
-                      </>
+                      <ChevronDown className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
                     )}
-                  </div>
-                  <div className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
-                    {formatRelativeTime(githubVault.lastSyncedAt)}
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                  <div className="text-[10.5px] font-medium text-[var(--ink-muted)]">
-                    Synced Vault
-                  </div>
-                  <div className="mt-1 font-mono-code tabular-nums text-xs font-semibold text-[var(--ink)]">
-                    {githubVault.storyCount}{' '}
-                    {githubVault.storyCount === 1 ? 'story' : 'stories'} ·{' '}
-                    {githubVault.mediaCount}{' '}
-                    {githubVault.mediaCount === 1 ? 'img' : 'imgs'}
-                  </div>
-                  <div className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
-                    {githubVault.mediaBytes > 0
-                      ? `${formatBytes(githubVault.mediaBytes)} media`
-                      : 'APK + PC ready'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Live Progress Bar */}
-              {ghBusy && githubVault.progress && (
-                <div className="space-y-1 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 px-3 py-2.5">
-                  <div className="text-[11px] font-medium text-[var(--accent)]">
-                    {formatGitHubProgressLabel(githubVault.progress)}
-                  </div>
-                  {githubVault.progress.total > 0 && (
-                    <div className="h-1.5 w-full rounded-full bg-[var(--border)] overflow-hidden">
-                      <div
-                        className="h-full bg-[var(--accent)] transition-all duration-200"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.round(
-                              (githubVault.progress.completed / githubVault.progress.total) * 100,
-                            ),
-                          )}%`,
-                        }}
-                      />
-                    </div>
+                  </button>
+                  {guideOpen && (
+                    <ol className="px-3 pb-3 pt-1.5 space-y-1.5 text-[11px] text-[var(--ink-muted)] leading-relaxed border-t border-[var(--border)]/70 list-decimal list-inside">
+                      <li>
+                        Create a <strong className="text-[var(--ink)]">Private</strong> repo on
+                        GitHub (check <em>Add a README</em>).{' '}
+                        <a
+                          href="https://github.com/new"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] underline"
+                        >
+                          New repo
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </li>
+                      <li>
+                        Create a <strong className="text-[var(--ink)]">Fine-grained token</strong>{' '}
+                        with <strong className="text-[var(--ink)]">Contents: Read and write</strong>
+                        .{' '}
+                        <a
+                          href="https://github.com/settings/personal-access-tokens/new"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-0.5 font-medium text-[var(--accent)] underline"
+                        >
+                          New token
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </li>
+                      <li>Enter the same repo and token on your Android APK and PC browser.</li>
+                    </ol>
                   )}
                 </div>
-              )}
 
-              {/* Toggles */}
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2">
+                      <label
+                        htmlFor="gh-vault-repo"
+                        className="block text-[11px] font-medium text-[var(--ink)] mb-1"
+                      >
+                        Private Repository
+                      </label>
+                      <input
+                        id="gh-vault-repo"
+                        type="text"
+                        value={repoInput}
+                        onChange={(e) => {
+                          setRepoInput(e.target.value);
+                          if (localFormError) setLocalFormError(null);
+                        }}
+                        placeholder="username/chronicle-vault"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="gh-vault-branch"
+                        className="block text-[11px] font-medium text-[var(--ink)] mb-1"
+                      >
+                        Branch
+                      </label>
+                      <input
+                        id="gh-vault-branch"
+                        type="text"
+                        value={branchInput}
+                        onChange={(e) => setBranchInput(e.target.value)}
+                        placeholder="main"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="gh-vault-token"
+                        className="block text-[11px] font-medium text-[var(--ink)]"
+                      >
+                        Fine-Grained Token
+                      </label>
+                      <a
+                        href="https://github.com/settings/personal-access-tokens/new"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                      >
+                        Get token
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+                    <div className="relative">
+                      <KeyRound className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                      <input
+                        id="gh-vault-token"
+                        type={showToken ? 'text' : 'password'}
+                        value={tokenInput}
+                        onChange={(e) => {
+                          setTokenInput(e.target.value);
+                          if (localFormError) setLocalFormError(null);
+                        }}
+                        placeholder="github_pat_..."
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] pl-8 pr-9 py-2 text-xs font-mono-code text-[var(--ink)] placeholder:text-[var(--ink-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowToken((v) => !v)}
+                        aria-label={showToken ? 'Hide token' : 'Show token'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer p-0.5"
+                      >
+                        {showToken ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {(localFormError || githubVault.errorMessage) && (
+                  <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-2.5 text-xs text-[var(--danger)] flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{localFormError || githubVault.errorMessage}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={ghBusy}
+                  className="chronicle-tactile w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {ghBusy ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Connecting…
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="h-3.5 w-3.5" />
+                      Connect GitHub Vault
+                    </>
+                  )}
+                </button>
+              </form>
+            ) : (
               <div className="space-y-2">
-                <label className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 px-3.5 py-2.5 cursor-pointer">
+                <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--ink)]">
-                      Automatic sync (APK ↔ PC)
+                    <div className="text-xs font-medium text-[var(--ink)]">
+                      Auto-sync stories (APK ↔ PC)
                     </div>
                     <div className="text-[11px] text-[var(--ink-muted)]">
-                      Pushes edits ~3s after changes &amp; checks updates on app focus.
+                      Saves edits automatically &amp; pulls updates when returning to the app.
                     </div>
                   </div>
                   <input
@@ -683,13 +663,13 @@ export function CloudSyncModal({
                   />
                 </label>
 
-                <label className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 px-3.5 py-2.5 cursor-pointer">
+                <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--ink)]">
-                      Sync portraits &amp; maps
+                    <div className="text-xs font-medium text-[var(--ink)]">
+                      Also mirror images to GitHub
                     </div>
                     <div className="text-[11px] text-[var(--ink-muted)]">
-                      Mirrors uploaded images to your private repo and caches locally.
+                      Leave off when using Google Drive for images to keep your repo light.
                     </div>
                   </div>
                   <input
@@ -699,455 +679,176 @@ export function CloudSyncModal({
                     className="h-4 w-4 accent-[var(--accent)] cursor-pointer shrink-0"
                   />
                 </label>
-              </div>
 
-              {/* Manual Actions */}
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={ghBusy}
-                  onClick={githubVault.onPushNow}
-                  className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${ghBusy ? 'animate-spin' : ''}`} />
-                  Sync Now
-                </button>
-                <button
-                  type="button"
-                  disabled={ghBusy}
-                  onClick={githubVault.onPullNow}
-                  className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                >
-                  <CloudDownload className="h-3.5 w-3.5" />
-                  Pull from Vault
-                </button>
-              </div>
-
-              {githubVault.errorMessage && (
-                <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-[var(--danger)] flex items-start gap-2">
-                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{githubVault.errorMessage}</span>
-                </div>
-              )}
-
-              <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                Works offline-first inside the Android APK and on any PC browser. Only changed
-                stories and new images are uploaded; your token is never exported in backups.
-              </p>
-            </div>
-          )
-        ) : !authReady ? (
-          <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--ink-muted)]">
-            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-            Checking cloud session…
-          </div>
-        ) : !user ? (
-          <div className="space-y-4">
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--canvas)]/70 p-4 space-y-2.5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink)]">
-                <Smartphone className="h-4 w-4 text-[var(--accent)] shrink-0" />
-                Sync stories &amp; images across PC &amp; phone for free
-              </div>
-              <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                Sign in with Google to privately back up and auto-sync your stories, Kinds, Relations,
-                Mindmap layouts, Atlas pins, and Folio boards—plus sync uploaded portraits and maps
-                through your private Google Drive app folder. Chronicle always works offline first.
-              </p>
-              <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] pt-1">
-                <ShieldCheck className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
-                Private to your account only · Never accesses your personal Drive files
-              </div>
-            </div>
-
-            {errorMessage && (
-              <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-[var(--danger)] flex items-start gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>{errorMessage}</span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={onSignIn}
-              className="chronicle-tactile w-full inline-flex items-center justify-center gap-2.5 rounded-xl border border-[#747775]/40 bg-white px-4 py-2.5 text-sm font-medium text-[#1F1F1F] shadow-xs hover:bg-[#F8FAFD] transition-colors cursor-pointer"
-            >
-              <GoogleLogoSvg />
-              <span>Sign in with Google</span>
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {/* Signed-in Account Card */}
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/70 p-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                {user.photoURL ? (
-                  <img
-                    src={user.photoURL}
-                    alt=""
-                    referrerPolicy="no-referrer"
-                    className="h-9 w-9 rounded-full border border-[var(--border)] object-cover shrink-0"
-                  />
-                ) : (
-                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--accent-soft)] text-xs font-bold text-[var(--accent)] shrink-0">
-                    {(user.displayName || user.email || 'U').slice(0, 1).toUpperCase()}
+                {githubVault.errorMessage && (
+                  <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-2.5 text-xs text-[var(--danger)] flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{githubVault.errorMessage}</span>
                   </div>
                 )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* SECTION 2: Portraits & Maps — Google Drive */}
+        {driveSync && (
+          <section className="border-t border-[var(--border)] pt-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <HardDrive className="h-4 w-4 text-[var(--accent)] shrink-0" />
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[var(--ink)] truncate">
-                    {user.displayName || 'Signed in'}
-                  </div>
-                  <div className="text-[11px] text-[var(--ink-muted)] truncate">
-                    {user.email}
-                  </div>
+                  <h3 className="text-xs font-semibold text-[var(--ink)]">
+                    Portraits &amp; Maps — Google Drive
+                  </h3>
+                  <p className="text-[11px] text-[var(--ink-muted)] truncate tabular-nums">
+                    {driveConnected
+                      ? `${user?.email || 'Connected'} · ${driveSync.remoteCount} ${
+                          driveSync.remoteCount === 1 ? 'image' : 'images'
+                        }${driveSync.remoteBytes > 0 ? ` (${formatBytes(driveSync.remoteBytes)})` : ''}`
+                      : 'Full-quality images in your private 15 GB Drive app folder'}
+                  </p>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={onSignOut}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors cursor-pointer shrink-0"
-              >
-                <LogOut className="h-3 w-3" />
-                Sign out
-              </button>
+              {driveConnected && driveSync.onDisconnect && (
+                <button
+                  type="button"
+                  onClick={driveSync.onDisconnect}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors cursor-pointer shrink-0"
+                >
+                  <LogOut className="h-3 w-3" />
+                  Disconnect
+                </button>
+              )}
             </div>
 
-            {/* First-time cloud vs local choice banner */}
-            {syncState === 'needs_choice' && conflictInfo && (
-              <div className="rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)] p-3.5 space-y-2.5">
-                <div className="text-xs font-semibold text-[var(--ink)]">
-                  Cloud backup found ({conflictInfo.cloudStoryCount}{' '}
-                  {conflictInfo.cloudStoryCount === 1 ? 'story' : 'stories'})
-                </div>
+            {!authReady ? (
+              <div className="flex items-center gap-2 py-2 text-xs text-[var(--ink-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                Checking Google Drive session…
+              </div>
+            ) : !driveConnected ? (
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={driveSync.syncing}
+                  onClick={driveSync.onConnect}
+                  className="chronicle-tactile w-full inline-flex items-center justify-center gap-2 rounded-xl border border-[#747775]/40 bg-white px-4 py-2 text-xs font-medium text-[#1F1F1F] shadow-xs hover:bg-[#F8FAFD] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <GoogleLogoSvg />
+                  <span>{user ? 'Reconnect Google Drive' : 'Connect Google Drive'}</span>
+                </button>
                 <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                  Your account already has stories saved in the cloud (updated{' '}
-                  {formatRelativeTime(conflictInfo.cloudUpdatedAtMs)}). Choose which copy to keep
-                  first:
+                  Private to Chronicle only — never reads your personal Drive files. Cached locally
+                  on each device for offline speed.
                 </p>
-                <div className="space-y-2 pt-1">
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[var(--ink)]">
+                      Auto-upload new portraits &amp; maps
+                    </div>
+                    <div className="text-[11px] text-[var(--ink-muted)]">
+                      Uploads high-quality images to Drive right after you add them.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={driveSync.autoSync}
+                    onChange={(e) => driveSync.onToggleAutoSync(e.target.checked)}
+                    className="h-4 w-4 accent-[var(--accent)] cursor-pointer shrink-0"
+                  />
+                </label>
+
+                {/* Explicit User-Confirmed Cleanup for Unused Drive Files */}
+                {driveSync.orphans.length > 0 && !confirmCleanupOpen && (
                   <button
                     type="button"
-                    disabled={isBusy}
-                    onClick={onMergeBoth}
-                    className="chronicle-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                    disabled={driveSync.syncing}
+                    onClick={() => setConfirmCleanupOpen(true)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[11px] font-medium text-[var(--ink-muted)] hover:border-[var(--danger)]/50 hover:text-[var(--danger)] disabled:opacity-50 transition-colors cursor-pointer"
                   >
-                    <GitMerge className="h-3.5 w-3.5" />
-                    Merge Both (Keep Cloud + Local Stories)
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Clean up {driveSync.orphans.length} unused Drive{' '}
+                    {driveSync.orphans.length === 1 ? 'file' : 'files'} (
+                    {formatBytes(orphanTotalBytes)})
                   </button>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={onPullNow}
-                      className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                    >
-                      <CloudDownload className="h-3.5 w-3.5" />
-                      Load Cloud Only
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={onPushNow}
-                      className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                    >
-                      <CloudUpload className="h-3.5 w-3.5" />
-                      Upload This Device
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Status Summary */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <div className="text-[10.5px] font-medium text-[var(--ink-muted)]">Story Data</div>
-                <div className="mt-1 flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
-                  {syncState === 'syncing' || syncState === 'checking' ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                      Syncing…
-                    </>
-                  ) : syncState === 'synced' ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                      Up to date
-                    </>
-                  ) : syncState === 'error' ? (
-                    <>
-                      <CloudOff className="h-3.5 w-3.5 text-[var(--danger)]" />
-                      Sync paused
-                    </>
-                  ) : (
-                    <>
-                      <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      Ready
-                    </>
-                  )}
-                </div>
-                <div className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
-                  {formatRelativeTime(lastSyncedAt)}
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <div className="text-[10.5px] font-medium text-[var(--ink-muted)]">Cloud Library</div>
-                <div className="mt-1 font-mono-code tabular-nums text-sm font-semibold text-[var(--ink)]">
-                  {cloudStoryCount} {cloudStoryCount === 1 ? 'story' : 'stories'}
-                </div>
-                <div className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
-                  Incremental sync
-                </div>
-              </div>
-            </div>
-
-            {/* Auto-Sync Toggle */}
-            <label className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 px-3.5 py-2.5 cursor-pointer">
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-[var(--ink)]">
-                  Automatic cross-device sync
-                </div>
-                <div className="text-[11px] text-[var(--ink-muted)]">
-                  Saves changed stories ~3s after edits and pulls updates live.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={autoSync}
-                onChange={(e) => onToggleAutoSync(e.target.checked)}
-                className="h-4 w-4 accent-[var(--accent)] cursor-pointer shrink-0"
-              />
-            </label>
-
-            {/* Manual Story Actions */}
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={onPushNow}
-                className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-                Sync Now
-              </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={onPullNow}
-                className="chronicle-tactile inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50 cursor-pointer"
-              >
-                <CloudDownload className="h-3.5 w-3.5" />
-                Pull from Cloud
-              </button>
-            </div>
-
-            {errorMessage && (
-              <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-[var(--danger)] space-y-1.5">
-                <div className="flex items-start gap-2">
-                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{errorMessage}</span>
-                </div>
-                {quotaExceeded && (
-                  <p className="text-[11px] text-[var(--ink-muted)] pl-6">
-                    Free-tier daily quota resets at midnight Pacific.{' '}
-                    <a
-                      href={FIREBASE_CONSOLE_UPGRADE_URL}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="underline font-medium text-[var(--accent)]"
-                    >
-                      Open Firestore quota details
-                    </a>
-                  </p>
                 )}
-              </div>
-            )}
 
-            {/* Google Drive Image Sync Card */}
-            {driveSync && (
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--canvas)]/60 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <HardDrive className="h-4 w-4 text-[var(--accent)] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[var(--ink)] truncate">
-                        Google Drive Image Sync
-                      </div>
-                      <div className="text-[10.5px] text-[var(--ink-muted)]">
-                        Private app folder · Portraits &amp; maps
-                      </div>
+                {driveSync.orphans.length > 0 && confirmCleanupOpen && (
+                  <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2">
+                    <div className="text-xs font-semibold text-[var(--danger)] flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      Delete {driveSync.orphans.length} unused{' '}
+                      {driveSync.orphans.length === 1 ? 'file' : 'files'} from Drive?
                     </div>
-                  </div>
-
-                  <span
-                    className={`inline-flex items-center gap-1 text-[11px] font-semibold shrink-0 ${
-                      driveSync.syncing
-                        ? 'text-[var(--accent)]'
-                        : driveSync.connected
-                        ? 'text-[var(--success)]'
-                        : 'text-[var(--ink-muted)]'
-                    }`}
-                  >
-                    {driveSync.syncing ? (
-                      <>
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                        Syncing
-                      </>
-                    ) : driveSync.connected ? (
-                      <>
-                        <Check className="h-3 w-3" />
-                        Connected
-                      </>
-                    ) : (
-                      'Not connected'
-                    )}
-                  </span>
-                </div>
-
-                {!driveSync.connected ? (
-                  <div className="space-y-2.5">
                     <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                      Connect Google Drive to sync uploaded portraits and maps across your phone and
-                      PC using your private app folder (free with your 15 GB Google Drive storage).
-                      Images are cached locally on each device after their first load.
+                      Permanently removes {driveSync.orphans.length} unreferenced image{' '}
+                      {driveSync.orphans.length === 1 ? 'file' : 'files'} (
+                      {formatBytes(orphanTotalBytes)}). Active portraits and maps are untouched.
                     </p>
-                    <button
-                      type="button"
-                      disabled={driveSync.syncing}
-                      onClick={driveSync.onConnect}
-                      className="chronicle-tactile w-full inline-flex items-center justify-center gap-2 rounded-xl border border-[#747775]/40 bg-white px-3.5 py-2 text-xs font-medium text-[#1F1F1F] shadow-xs hover:bg-[#F8FAFD] disabled:opacity-50 transition-colors cursor-pointer"
-                    >
-                      <GoogleLogoSvg />
-                      <span>Connect Google Drive</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[11px]">
-                      <span className="inline-flex items-center gap-1.5 text-[var(--ink)] font-medium">
-                        <ImageIcon className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                        <span className="font-mono-code tabular-nums">
-                          {driveSync.remoteCount}
-                        </span>{' '}
-                        {driveSync.remoteCount === 1 ? 'image' : 'images'} in Drive
-                        {driveSync.remoteBytes > 0 ? ` (${formatBytes(driveSync.remoteBytes)})` : ''}
-                      </span>
-                      <span className="text-[var(--ink-muted)] shrink-0">
-                        {formatRelativeTime(driveSync.lastSyncedAt)}
-                      </span>
-                    </div>
-
-                    {driveSync.syncing && (
-                      <div className="space-y-1">
-                        <div className="text-[11px] font-medium text-[var(--accent)]">
-                          {formatDriveProgressLabel(driveSync.progress)}
-                        </div>
-                        {driveSync.progress && driveSync.progress.total > 0 && (
-                          <div className="h-1.5 w-full rounded-full bg-[var(--border)] overflow-hidden">
-                            <div
-                              className="h-full bg-[var(--accent)] transition-all duration-200"
-                              style={{
-                                width: `${Math.min(
-                                  100,
-                                  Math.round(
-                                    (driveSync.progress.completed / driveSync.progress.total) * 100,
-                                  ),
-                                )}%`,
-                              }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    <label className="flex items-center justify-between gap-3 cursor-pointer pt-0.5">
-                      <span className="text-[11px] text-[var(--ink-muted)]">
-                        Auto-upload new portraits &amp; maps to Drive
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={driveSync.autoSync}
-                        onChange={(e) => driveSync.onToggleAutoSync(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer shrink-0"
-                      />
-                    </label>
-
-                    <button
-                      type="button"
-                      disabled={driveSync.syncing}
-                      onClick={driveSync.onSyncNow}
-                      className="chronicle-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${driveSync.syncing ? 'animate-spin' : ''}`} />
-                      Sync Images Now
-                    </button>
-
-                    {/* Explicit User-Confirmed Cleanup for Unused Drive Files */}
-                    {driveSync.orphans.length > 0 && !confirmCleanupOpen && (
+                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmCleanupOpen(false)}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--border-strong)] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
                       <button
                         type="button"
                         disabled={driveSync.syncing}
-                        onClick={() => setConfirmCleanupOpen(true)}
-                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[11px] font-medium text-[var(--ink-muted)] hover:border-[var(--danger)]/50 hover:text-[var(--danger)] disabled:opacity-50 transition-colors cursor-pointer"
+                        onClick={() => {
+                          setConfirmCleanupOpen(false);
+                          driveSync.onConfirmDeleteOrphans();
+                        }}
+                        className="rounded-lg bg-[var(--danger)] px-2.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Clean up {driveSync.orphans.length} unused Drive{' '}
-                        {driveSync.orphans.length === 1 ? 'file' : 'files'} (
-                        {formatBytes(orphanTotalBytes)})
+                        Confirm Delete
                       </button>
-                    )}
-
-                    {driveSync.orphans.length > 0 && confirmCleanupOpen && (
-                      <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2">
-                        <div className="text-xs font-semibold text-[var(--danger)] flex items-center gap-1.5">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                          Delete {driveSync.orphans.length} unused{' '}
-                          {driveSync.orphans.length === 1 ? 'file' : 'files'} from Google Drive?
-                        </div>
-                        <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                          This permanently removes {driveSync.orphans.length} unreferenced image{' '}
-                          {driveSync.orphans.length === 1 ? 'file' : 'files'} (
-                          {formatBytes(orphanTotalBytes)}) from your private Chronicle Google Drive
-                          folder. Active portraits and maps are not affected. This cannot be undone.
-                        </p>
-                        <div className="grid grid-cols-2 gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setConfirmCleanupOpen(false)}
-                            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--border-strong)] cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            disabled={driveSync.syncing}
-                            onClick={() => {
-                              setConfirmCleanupOpen(false);
-                              driveSync.onConfirmDeleteOrphans();
-                            }}
-                            className="rounded-lg bg-[var(--danger)] px-2.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                          >
-                            Confirm Delete
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {driveSync.errorMessage && (
-                  <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[11px] text-[var(--danger)] flex items-start gap-1.5">
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                    <span>{driveSync.errorMessage}</span>
+                    </div>
                   </div>
                 )}
               </div>
             )}
 
-            <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-              Story text syncs incrementally via Firebase; uploaded portraits and maps sync
-              privately through your own Google Drive app folder and cache locally on each device.
-            </p>
+            {driveSync.errorMessage && (
+              <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-2.5 text-xs text-[var(--danger)] flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{driveSync.errorMessage}</span>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Synced 30-Day Story Bin Footer */}
+        {onOpenStoryBin && (
+          <div className="border-t border-[var(--border)] pt-4 flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <Trash2 className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-semibold text-[var(--ink)] tabular-nums">
+                  Synced {binRetentionDays}-day Story Bin
+                  {binnedStoryCount > 0 ? ` · ${binnedStoryCount}` : ''}
+                </div>
+                <div className="text-[10.5px] text-[var(--ink-muted)] leading-snug">
+                  Deleted stories auto-remove from GitHub after {binRetentionDays} days.
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenStoryBin();
+              }}
+              className="shrink-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer whitespace-nowrap"
+            >
+              Open Bin
+            </button>
           </div>
         )}
       </div>

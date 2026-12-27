@@ -654,6 +654,12 @@ export interface PeekItemConfig {
 
 export type PortraitFrameShape = 'inherit' | 'circle' | 'rounded' | 'square' | 'tall';
 
+export interface RoleHierarchyTier {
+  id: string;
+  label?: string;
+  roles: string[];
+}
+
 export interface Kind {
   id: string;
   storyId: string;
@@ -683,12 +689,16 @@ export interface Kind {
   librarySubtitleFieldId: string | null;
   inactiveValues: string[];
   roleOptions: string[];
+  /** Default internal role hierarchy ladder (used strictly when isGroup is true) */
+  defaultRoleHierarchy?: RoleHierarchyTier[];
   captureLayout: string[]; // ordered action ids
   sheetLayout: SheetSectionConfig[];
   peekLayout: PeekItemConfig[];
   aiHint: string;
   sort: number;
   hiddenInLibrary?: boolean;
+  /** Soft-deleted timestamp so binned entries can restore their Kind without becoming orphans */
+  deletedAt?: number | null;
 }
 
 export interface RelationType {
@@ -729,6 +739,8 @@ export interface Entry {
   pinned: boolean;
   minor: boolean;
   coverMediaId?: string | null;
+  /** Optional per-group custom role hierarchy override (null/undefined inherits Kind default) */
+  roleHierarchy?: RoleHierarchyTier[] | null;
   createdAt: number;
   deletedAt: number | null;
 }
@@ -1032,6 +1044,8 @@ export interface LinkInterval {
   end: UnitNumber | null;
   endSeq: number | null;
   endOpId: string | null;
+  /** Distinguishes leaving/unlinking from an in-place role/note change */
+  endReason?: 'unlinked' | 'role_change' | null;
   role?: string;
   note?: string;
   certaintyTimeline: Array<{ chapter: UnitNumber; seq: number; certainty: Certainty }>;
@@ -1192,6 +1206,13 @@ export interface MotionSettings {
 export type FloatingArrowShape = 'tab' | 'pill' | 'circle' | 'bookmark' | 'chevron';
 export type FloatingArrowSize = 'xs' | 'sm' | 'md' | 'lg';
 
+export interface PurgedStoryTombstone {
+  storyId: string;
+  title: string;
+  templateOrigin?: string | null;
+  purgedAt: number;
+}
+
 export interface AppSettings {
   theme: ThemeMode;
   accentColor?: string;
@@ -1226,6 +1247,14 @@ export interface AppSettings {
   mediaIncludeInExport?: boolean;
   /** Display name of currently linked local media folder (File System Access API) */
   mediaFolderName?: string | null;
+  /** Built-in showcase seed origins dismissed/deleted by the user so updates never re-seed them */
+  dismissedSeedOrigins?: string[];
+  /** Synced tombstones for permanently deleted stories so cloud/GitHub & other devices remove them cleanly */
+  purgedStoryTombstones?: PurgedStoryTombstone[];
+  /** Timestamp (ms) of the user's last manual full/story backup download */
+  lastBackupAt?: number | null;
+  /** Format of the user's last manual backup download */
+  lastBackupFormat?: 'zip' | 'json' | 'story_zip' | 'story_json' | null;
 }
 
 export interface ChronicleDatabase {

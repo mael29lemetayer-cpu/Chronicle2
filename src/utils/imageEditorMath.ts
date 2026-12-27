@@ -121,6 +121,25 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i;
+
+/**
+ * Validates whether a File/Blob picked from desktop, mobile, or Android WebView
+ * is a usable image. Android `content://` pickers frequently report an empty
+ * `file.type` or `application/octet-stream`, so those are accepted safely.
+ */
+export function isLikelyImageFile(
+  file: { type?: string | null; name?: string | null } | null | undefined,
+): boolean {
+  if (!file) return false;
+  const mime = (file.type ?? '').trim().toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  if (mime === '' || mime === 'application/octet-stream') return true;
+  const name = (file.name ?? '').trim();
+  if (name && IMAGE_FILE_EXT_RE.test(name)) return true;
+  return false;
+}
+
 export function getOrientedDimensions(
   naturalWidth: number,
   naturalHeight: number,
@@ -410,7 +429,9 @@ export async function renderEditedImage(
 
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
-    el.crossOrigin = 'anonymous';
+    if (/^https?:\/\//i.test(sourceUrl)) {
+      el.crossOrigin = 'anonymous';
+    }
     el.onload = () => resolve(el);
     el.onerror = () => reject(new Error('Could not decode image for editing'));
     el.src = sourceUrl;

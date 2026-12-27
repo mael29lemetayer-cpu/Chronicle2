@@ -21,6 +21,7 @@ import { buildStoryIndex, getActiveLinks, getVisibleEntrySnapshots } from '../en
 
 export const MAGUS_SEED_ORIGIN = 'Magus of the Library (Atlatonan Chronicle)';
 export const LOTM_BOOK1_SEED_ORIGIN = 'Lord of the Mysteries — Book 1 (Complete)';
+export const GOLDEN_KAMUY_SEED_ORIGIN = 'Golden Kamuy (Hokkaido Gold Hunt)';
 
 /**
  * Instant, zero-cost bootstrap database shell used for the ~3-5ms while
@@ -66,9 +67,15 @@ export function createBootstrapDatabase(): ChronicleDatabase {
 
 export function createStoryFromTemplate(
   template: StoryTemplate,
-  opts: { name: string; emoji?: string; color?: string; totalChapters?: number | null },
+  opts: {
+    name: string;
+    emoji?: string;
+    color?: string;
+    totalChapters?: number | null;
+    fixedStoryId?: string;
+  },
 ): { story: Story; kinds: Kind[]; relationTypes: RelationType[] } {
-  const storyId = createId('story');
+  const storyId = opts.fixedStoryId || createId('story');
   const kindIdMap = new Map<string, string>();
   const relIdMap = new Map<string, string>();
 
@@ -703,6 +710,10 @@ export function exportStoryMarkdown(
     ``,
   ];
 
+  const storyNotes = db.notes.filter(
+    (n) => n.storyId === storyId && n.deletedAt === null && n.chapter <= chapter,
+  );
+
   for (const snap of snaps) {
     lines.push(`---`);
     lines.push(`## ${snap.entry.name} (${snap.kind.name})`);
@@ -715,9 +726,18 @@ export function exportStoryMarkdown(
     if (snap.description) {
       lines.push(``, snap.description);
     }
-    const fieldRows = snap.kind.fields
-      .filter((f) => !f.archived && snap.fields[f.id])
-      .map((f) => `- **${f.label}:** ${snap.fields[f.id].value}`);
+    const fieldRows: string[] = [];
+    for (const f of snap.kind.fields) {
+      if (f.archived) continue;
+      if (f.type === 'list') {
+        const vals = snap.listFields[f.id];
+        if (vals && vals.length > 0) {
+          fieldRows.push(`- **${f.label}:** ${vals.join(', ')}`);
+        }
+      } else if (snap.fields[f.id]?.value) {
+        fieldRows.push(`- **${f.label}:** ${snap.fields[f.id].value}`);
+      }
+    }
     if (fieldRows.length > 0) {
       lines.push(``, `### Details`, ...fieldRows);
     }
@@ -731,6 +751,32 @@ export function exportStoryMarkdown(
         if (!rel || !other) continue;
         const label = isOut ? rel.name : rel.reverseName;
         lines.push(`- ${label} [[${other.name}]]${l.role ? ` (${l.role})` : ''}`);
+      }
+    }
+    if (snap.quotes.length > 0) {
+      lines.push(``, `### Quotes`);
+      for (const q of snap.quotes) {
+        lines.push(`> "${q.text}" (${story.vocabulary.unitSingular} ${q.chapter})`);
+      }
+    }
+    const attachedNotes = storyNotes.filter((n) => n.mentionEntryIds.includes(snap.entry.id));
+    if (snap.logNotes.length > 0 || attachedNotes.length > 0) {
+      lines.push(``, `### Notes`);
+      for (const n of snap.logNotes) {
+        lines.push(`- **${story.vocabulary.unitSingular} ${n.chapter}:** ${n.text}`);
+      }
+      for (const an of attachedNotes) {
+        lines.push(`- **${story.vocabulary.unitSingular} ${an.chapter}:** ${an.text}`);
+      }
+    }
+    const entryEvents = index.events.filter(
+      (ev) => ev.chapter <= chapter && ev.entryId === snap.entry.id,
+    );
+    if (entryEvents.length > 0) {
+      lines.push(``, `### Timeline`);
+      for (const ev of entryEvents) {
+        const desc = ev.note ? `${ev.title} — ${ev.note}` : ev.title;
+        lines.push(`- **${story.vocabulary.unitSingular} ${ev.chapter}:** ${desc}`);
       }
     }
     lines.push(``);

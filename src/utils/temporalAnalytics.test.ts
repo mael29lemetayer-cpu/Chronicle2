@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialDatabase, duplicateStory } from '../data/seedAndFixtures';
-import { buildStoryIndex } from '../engine/storyIndex';
+import { buildStoryIndex, getVisibleEntrySnapshots } from '../engine/storyIndex';
 import {
   buildEntryChapterDiff,
   buildPreviouslyOnRecap,
@@ -11,6 +11,7 @@ import {
   getChapterCast,
   getEffectiveMaxChapter,
   isEntryDiscoveredAt,
+  shouldShowFutureNodesOnMindmap,
   stepSpoilerLockChapter,
 } from './temporalAnalytics';
 import { evaluateConsoleInput } from './mathConsoleEngine';
@@ -175,3 +176,28 @@ test('Console supports recap, cast, and absent commands and duplicateStory prese
   const copiedKinds = dup.db.kinds.filter((k) => k.storyId === dup.newStoryId);
   assert.equal(copiedStory.workspaceSettings?.libraryViewByKind[copiedKinds[0].id], 'table');
 });
+
+test('shouldShowFutureNodesOnMindmap prevents future entries from leaking at chapter 0 by default', () => {
+  assert.equal(shouldShowFutureNodesOnMindmap('off', false), false);
+  assert.equal(shouldShowFutureNodesOnMindmap('off', true), true);
+  assert.equal(shouldShowFutureNodesOnMindmap('dim', false), true);
+  assert.equal(shouldShowFutureNodesOnMindmap('dim', true), true);
+  assert.equal(shouldShowFutureNodesOnMindmap('hide', false), false);
+  assert.equal(shouldShowFutureNodesOnMindmap('hide', true), false);
+
+  const db = createInitialDatabase();
+  const story = db.stories[0];
+  const kinds = db.kinds.filter((k) => k.storyId === story.id);
+  const rels = db.relationTypes.filter((r) => r.storyId === story.id && !r.archived);
+  const entries = db.entries.filter((e) => e.storyId === story.id && e.deletedAt === null);
+  const index = buildStoryIndex(story.id, db.logs, rels);
+
+  const ch0Visible = getVisibleEntrySnapshots(index, entries, kinds, 0, {
+    showFuture: shouldShowFutureNodesOnMindmap('off', false),
+  });
+  for (const snap of ch0Visible) {
+    assert.ok(snap.firstSeen <= 0, `Expected ${snap.name} firstSeen <= 0, got ${snap.firstSeen}`);
+  }
+  assert.equal(ch0Visible.length, 0);
+});
+

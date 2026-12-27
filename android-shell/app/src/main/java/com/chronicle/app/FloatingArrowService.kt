@@ -14,6 +14,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -22,6 +23,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -393,7 +395,38 @@ class FloatingArrowService : Service() {
                 ),
                 "ChronicleAndroid"
             )
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = filePathCallback
+                    // Temporarily hide overlay drawer so Android's system photo picker is completely unobstructed
+                    drawerContainer?.visibility = View.INVISIBLE
+                    onFilePickerDone = {
+                        drawerContainer?.post {
+                            drawerContainer?.visibility = View.VISIBLE
+                        }
+                    }
+                    return try {
+                        val pickerIntent = Intent(this@FloatingArrowService, FilePickerActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra(FilePickerActivity.EXTRA_ACCEPT_TYPES, fileChooserParams?.acceptTypes)
+                            putExtra(
+                                FilePickerActivity.EXTRA_ALLOW_MULTIPLE,
+                                fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                            )
+                        }
+                        startActivity(pickerIntent)
+                        true
+                    } catch (_: Exception) {
+                        deliverFilePickerResult(null)
+                        false
+                    }
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
                     view: WebView,
@@ -618,6 +651,21 @@ class FloatingArrowService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+        @Volatile
+        private var onFilePickerDone: (() -> Unit)? = null
+
+        fun deliverFilePickerResult(uris: Array<Uri>?) {
+            val cb = pendingFileCallback
+            pendingFileCallback = null
+            cb?.onReceiveValue(uris)
+            val restore = onFilePickerDone
+            onFilePickerDone = null
+            restore?.invoke()
+        }
 
         const val ACTION_START = "com.chronicle.app.action.START_OVERLAY"
         const val ACTION_STOP = "com.chronicle.app.action.STOP_OVERLAY"

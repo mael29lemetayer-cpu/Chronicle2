@@ -261,6 +261,7 @@ export function buildStoryIndex(
           existingOpen.end = op.chapter;
           existingOpen.endSeq = op.seq;
           existingOpen.endOpId = op.id;
+          existingOpen.endReason = 'role_change';
           openLinks.delete(openKey);
 
           const carriedRole = nextRole;
@@ -277,6 +278,7 @@ export function buildStoryIndex(
             end: null,
             endSeq: null,
             endOpId: null,
+            endReason: null,
             role: carriedRole,
             note: carriedNote,
             certaintyTimeline: [{ chapter: op.chapter, seq: op.seq, certainty }],
@@ -308,6 +310,7 @@ export function buildStoryIndex(
           end: null,
           endSeq: null,
           endOpId: null,
+          endReason: null,
           role: op.payload.role,
           note: op.payload.note,
           certaintyTimeline: [{ chapter: op.chapter, seq: op.seq, certainty }],
@@ -340,6 +343,7 @@ export function buildStoryIndex(
           iv.end = op.chapter;
           iv.endSeq = op.seq;
           iv.endOpId = op.id;
+          iv.endReason = 'unlinked';
           openLinks.delete(openKey);
         }
         const tlFrom = getOrCreateTimeline(entryTimelines, op.entryId, op.chapter);

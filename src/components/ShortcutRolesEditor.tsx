@@ -84,6 +84,7 @@ interface ShortcutRolesEditorProps {
   onToggleShortcuts?: (open: boolean) => void;
   mobileNavOpen?: boolean;
   onToggleMobileNav?: (open: boolean) => void;
+  renderMode?: 'both' | 'shortcuts' | 'nav';
 }
 
 export function ShortcutRolesEditor({
@@ -97,6 +98,7 @@ export function ShortcutRolesEditor({
   onToggleShortcuts,
   mobileNavOpen,
   onToggleMobileNav,
+  renderMode = 'both',
 }: ShortcutRolesEditorProps) {
   const [shortcutSearch, setShortcutSearch] = useState('');
   const [newName, setNewName] = useState('');
@@ -250,6 +252,7 @@ export function ShortcutRolesEditor({
 
   return (
     <>
+      {(renderMode === 'both' || renderMode === 'shortcuts') && (
       <StudioAccordionSection
         emoji="⌨️"
         title="Shortcut Roles & Custom Actions"
@@ -558,8 +561,10 @@ export function ShortcutRolesEditor({
           </div>
         </div>
       </StudioAccordionSection>
+      )}
 
       {/* Navigation Bar & Default View Customization */}
+      {(renderMode === 'both' || renderMode === 'nav') && (
       <StudioAccordionSection
         emoji="🧭"
         title="Navigation & Default View"
@@ -701,6 +706,7 @@ export function ShortcutRolesEditor({
           </p>
         </div>
       </StudioAccordionSection>
+      )}
     </>
   );
 }

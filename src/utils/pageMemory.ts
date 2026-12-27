@@ -4,6 +4,10 @@ import type { ViewportCamera } from './viewportZoom';
 export interface TimelinePageMemory {
   viewMode: 'swimlanes' | 'feed' | 'matrix' | 'diff';
   orderMode: 'reading' | 'chronological';
+  sortDirection: 'asc' | 'desc';
+  rangePreset: 'all' | 'last1' | 'last5' | 'last10' | 'last25';
+  pinnedOnly: boolean;
+  matrixSort: 'active' | 'recent' | 'absent' | 'name';
   showChanges: boolean;
   mobileSwimlaneLayout: 'cards' | 'chart';
   zoom: number;
@@ -47,7 +51,7 @@ export interface LastStoryRouteMemory {
 }
 
 export interface InboxPageMemory {
-  section: 'proposals' | 'notes';
+  section: 'proposals' | 'notes' | 'theories';
   originFilter: string;
   noteFilter: 'inbox' | 'all';
 }
@@ -72,6 +76,7 @@ export interface StoryPageMemory {
   mindmapCamera?: MindmapCameraMemory;
   consoleTab?: string;
   settingsTab?: string;
+  entryHistorySortDirection?: 'asc' | 'desc';
   scrollByRoute?: Record<string, number>;
 }
 

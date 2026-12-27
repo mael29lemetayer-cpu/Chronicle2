@@ -36,9 +36,9 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val callback = fileChooserCallback
         fileChooserCallback = null
-        callback?.onReceiveValue(
-            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        )
+        val uris = FilePickerActivity.extractUris(result.resultCode, result.data)
+            ?: WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        callback?.onReceiveValue(uris)
     }
 
     private val syncReceiver = object : BroadcastReceiver() {
@@ -89,17 +89,29 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     fileChooserCallback?.onReceiveValue(null)
                     fileChooserCallback = filePathCallback
+                    val acceptTypes = fileChooserParams?.acceptTypes
+                    val allowMultiple =
+                        fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
                     return try {
-                        val chooserIntent = fileChooserParams?.createIntent()
-                            ?: Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "*/*"
-                            }
+                        val chooserIntent = FilePickerActivity.buildFilePickerIntent(
+                            acceptTypes,
+                            allowMultiple
+                        )
                         fileChooserLauncher.launch(chooserIntent)
                         true
                     } catch (_: Exception) {
-                        fileChooserCallback = null
-                        false
+                        try {
+                            val fallback = fileChooserParams?.createIntent()
+                                ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                                    addCategory(Intent.CATEGORY_OPENABLE)
+                                    type = FilePickerActivity.resolvePrimaryMimeType(acceptTypes)
+                                }
+                            fileChooserLauncher.launch(fallback)
+                            true
+                        } catch (_: Exception) {
+                            fileChooserCallback = null
+                            false
+                        }
                     }
                 }
             }

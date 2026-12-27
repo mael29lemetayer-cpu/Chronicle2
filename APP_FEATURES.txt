@@ -1,0 +1,734 @@
+================================================================================
+CHRONICLE — LIVING FEATURE LEDGER & DESIGN INTENT REGISTRY
+================================================================================
+File: /APP_FEATURES.txt
+Last Updated: 2026-12-27
+Purpose:
+  Single source of truth documenting EVERY feature of the Chronicle web/mobile
+  application, WHY it exists (intended design intent), WHERE it lives in the UI
+  and codebase, and what INVARIANTS must never be broken or silently removed.
+
+Maintenance Rule:
+  1. Consult this ledger BEFORE making any feature, refactor, or UI change.
+  2. Update this ledger AFTER EVERY change (add new features, update modified
+     behavior/file references, never silently drop an active feature without
+     explicit user approval).
+  3. Never mark a feature REMOVED unless the user explicitly requested removal.
+
+Status Legend:
+  [ACTIVE]   Implemented, wired, and verified.
+  [DEFERRED] Discussed and explicitly skipped/not wanted by the user.
+
+================================================================================
+SECTION 1: CORE ENGINE, TEMPORAL MODEL & SPOILER SAFETY
+================================================================================
+
+[F-001] Append-Only Temporal Chronicle Engine & Formula DSL            [ACTIVE]
+  Intent:
+    Every story fact is recorded as a chapter-stamped operation (`LogOp`) rather
+    than overwriting flat fields. This lets the reader scrub forward or backward
+    to any chapter and see exact historical states (names, affiliations, roles,
+    status, portraits, descriptions, notes, quotes, and relationships).
+  UI / Code:
+    src/engine/formulaEngine.ts, src/engine/registry.ts, src/engine/storyIndex.ts,
+    src/engine/normalize.ts, src/types/chronicle.ts
+  Guardrails:
+    - All statements execute via `compileFormulas` + `applyExecutionPlan` /
+      `runFormulaScript`.
+    - `MAYBE` prefix marks statements as `certainty: 'suspected'` across LINK,
+      SET, ALIAS, RENAME, DESC, NOTE, QUOTE, and NEW; re-logging without `MAYBE`
+      at a later chapter promotes via `CONFIRM`.
+    - Soft deletion (`deletedAt`) preserves undo/restore and bin recovery.
+
+[F-002] Spoiler Lock (Reading Horizon) & Chapter Slider Bar           [ACTIVE]
+  Intent:
+    Prevent readers from accidentally seeing future spoilers while browsing
+    entries, relations, theories, chapters, maps, charts, or exports. Users set
+    a Reading Progress (`readChapter`) and scrub `viewChapter` anywhere up to
+    that lock (or toggle future visibility when writing/researching).
+  UI / Code:
+    src/components/ChapterSliderBar.tsx, src/engine/storyIndex.ts,
+    src/utils/spoilerSafeExport.ts, src/App.tsx
+  Guardrails:
+    - Every view (Library, Entry Sheet, Chapter Page, Mindmap, Atlas, Gallery,
+      Timeline, Folio, Inbox Theories, CSV/Markdown exports) MUST respect
+      `story.viewChapter` and `story.spoilerLock` unless explicitly bypassed by
+      `showFutureEntries`.
+    - `ChapterSliderBar` MUST emit every chapter change immediately in real time
+      as the user drags (no debounce/deferral) so Mindmap, Folio, and all views
+      evolve live for every passing chapter.
+    - Pure `viewChapter` scrubs use a 1400ms IndexedDB save debounce (vs 350ms
+      for edits, still flushed immediately on `pagehide`/`beforeunload`) and do
+      not trigger full-library duplicate scans, cross-story scans, closed
+      Capture modal JSX construction, or sidebar/mobile-nav re-renders.
+
+[F-003] Multi-Stint Affiliation & Relation History Resolver           [ACTIVE]
+  Intent:
+    Characters frequently leave a faction, join another, and later rejoin the
+    original faction (e.g., Ogata joining Hijikata's party at Ch. 52, switching
+    to Sugimoto's party, then rejoining later). The history must distinguish
+    separate chronological stints (1st stint vs 2nd stint) instead of collapsing
+    them into one continuous span.
+  UI / Code:
+    src/utils/stintResolver.ts, src/components/EntrySheetView.tsx,
+    src/utils/linkIndex.ts
+  Guardrails:
+    - Each LINK -> UNLINK cycle produces a distinct stint interval with exact
+      start/end chapters and role metadata.
+    - Multiple concurrent affiliations are allowed; a one-click "Switch" action
+      unlinks the previous faction and links the new one cleanly in one step.
+
+[F-004] Global Undo / Redo History & Navigation Back/Forward Stack    [ACTIVE]
+  Intent:
+    Let users experiment freely with bulk edits, deletions, renames, and captures
+    knowing every mutation can be undone/redone cleanly, and every route/entry
+    jump supports browser-style Back/Forward navigation.
+  UI / Code:
+    src/utils/dbHistory.ts, src/utils/navigationHistory.ts, src/App.tsx
+  Guardrails:
+    - `commitDb` pushes undo snapshots and displays a timed undo snackbar.
+    - Soft-deleted stories, entries, notes, portraits, and log statements remain
+      recoverable from the 30-day Bin.
+
+================================================================================
+SECTION 2: STORY MANAGEMENT, SEED STORIES & TEMPLATES
+================================================================================
+
+[F-005] Multi-Story Switcher, Templates & 30-Day Soft-Delete Bin      [ACTIVE]
+  Intent:
+    Organize multiple books, manga, anime, TV shows, or worldbuilding projects
+    inside one workspace with customizable vocabulary ("Chapter", "Episode",
+    "Volume"), duplicate/template extraction, and safe 30-day deletion recovery.
+  UI / Code:
+    src/components/StorySwitcherModal.tsx, src/data/storyFactory.ts,
+    src/templates/builtinTemplates.ts, src/utils/storySyncEngine.ts
+  Guardrails:
+    - Deleting a story moves it to the 30-day Bin (`deletedAt`) and suppresses
+      seed re-injection so deleted seed stories never resurrect on reload.
+    - Built-in showcase stories: Golden Kamuy, Lord of the Mysteries (Book 1),
+      and Magus of the Library.
+
+[F-006] Story Overview (Home Dashboard)                               [ACTIVE]
+  Intent:
+    Provide an at-a-glance reading hub for the active story: reading progress,
+    recent chapter activity, pinned cast/items, quick jump into Capture/Library/
+    Chapters, and Compare/Diff shortcuts.
+  UI / Code:
+    src/components/StoryOverviewView.tsx, src/App.tsx
+
+================================================================================
+SECTION 3: CAPTURE SUITE (TAP, FULL-PROFILE BATCH, TEXT & PRESETS)
+================================================================================
+
+[F-007] Tap Capture Mode (Kind-Adapted Profile & Event Editor)        [ACTIVE]
+  Intent:
+    Fast, zero-syntax form for editing an existing entry or creating a single
+    entry with all Kind-specific fields, relations, role tags, status, notes,
+    quotes, aliases, renames, descriptions, portraits, and staging queue.
+  UI / Code:
+    src/components/CaptureSurface.tsx, src/components/CapturePresetPanel.tsx,
+    src/utils/capturePresets.ts, src/utils/captureLayoutHelpers.ts
+  Guardrails:
+    - Supports `MAYBE` (suspected/theory) toggle on actions.
+    - Supports staging multiple statements before applying as one atomic batch.
+
+[F-008] Full-Profile Batch Capture Mode                               [ACTIVE]
+  Intent:
+    Enable creating multiple new profiles or updating many existing entries in
+    one pass with full Tap-level profile parity (Kind fields, status, aliases,
+    description, notes, quotes, links/roles, switch faction, and portraits) plus
+    shared scene/chapter context and cross-entry Batch Links.
+  UI / Code:
+    src/components/CaptureSurface.tsx, src/components/BatchEntryProfilePanel.tsx,
+    src/utils/batchDiscoveryBuilder.ts, src/engine/workspaceHelpers.ts
+  Guardrails:
+    - Must retain full profile fields inside each batch row (not stripped back
+      to name-only rows).
+    - Accepts pre-seeded entries (`initialBatchEntryIds` from Library bulk bar
+      or Chapter Page cast) AND pre-seeded structured drafts (`initialBatchDrafts`
+      from CSV Import).
+
+[F-009] One-Click Duplicate Across Capture                            [ACTIVE]
+  Intent:
+    Speed up repetitive logging (e.g., logging several members of the same squad
+    or similar items) by cloning an entry/action and simply changing the name.
+  UI / Code:
+    src/utils/captureDuplicateHelpers.ts, src/components/CaptureSurface.tsx
+  Guardrails:
+    - Available in all three capture places: Tap New Entry form, Tap Staged
+      items, and Batch rows.
+
+[F-010] Text (Formula) Capture Mode & Live Compiler Preview           [ACTIVE]
+  Intent:
+    Power-user script editor with syntax highlighting, autocomplete, error/
+    warning diagnostics, and dry-run plan preview before committing.
+  UI / Code:
+    src/components/CaptureSurface.tsx, src/components/CaptureTextModePanel.tsx,
+    src/components/CapturePlanPreview.tsx, src/components/ClickableFormulaText.tsx,
+    src/engine/formulaEngine.ts
+
+[F-011] Auto-Saved Drafts for Batch Capture & Tap Staging             [ACTIVE]
+  Intent:
+    Prevent losing long Batch Capture sessions or queued Tap Staging actions if
+    the user accidentally closes the modal, navigates away, or reloads the page.
+  UI / Code:
+    src/utils/captureDraftStore.ts, src/utils/storageKeys.ts,
+    src/components/CaptureSurface.tsx
+  Guardrails:
+    - Persisted in `localStorage` scoped per story (`captureBatchDraft(storyId)`,
+      `captureTapStaged(storyId)`).
+    - Automatically restores on re-open with a clear "Draft restored · Discard
+      draft" banner (for Batch) and "Clear" button (for Staged items).
+    - Automatically clears the saved draft immediately upon successful Apply.
+    - Does NOT overwrite a saved draft when Batch is opened specifically from an
+      explicit pre-seed (`initialBatchEntryIds` or `initialBatchDrafts`).
+
+[F-012] Inline Batch Portrait Crop                                    [ACTIVE]
+  Intent:
+    When attaching portraits to brand-new entries directly inside Batch Capture,
+    allow the user to zoom, pan, and crop the image before applying so portraits
+    never appear poorly framed in avatars or sheets.
+  UI / Code:
+    src/components/BatchEntryProfilePanel.tsx, src/components/ImageCropModal.tsx,
+    src/components/ImageCropEditor.tsx, src/components/CaptureSurface.tsx,
+    src/App.tsx (`handleAttachBatchPortraits`)
+  Guardrails:
+    - `PendingBatchPortrait.cropped` (`CompressedImageResult`) is forwarded
+      through CaptureSurface / FloatingArrowOverlay to `handleAttachBatchPortraits`,
+      which uses `item.cropped` directly instead of re-compressing raw `item.file`.
+
+[F-013] Floating Quick-Capture Overlay & Android Companion Bridge     [ACTIVE]
+  Intent:
+    Keep an unobtrusive draggable edge tab/pill/orb available on top of reading
+    views (and standalone Android overlay mode) to log facts, quick notes, or
+    peek entries without losing reading flow.
+  UI / Code:
+    src/components/FloatingArrowOverlay.tsx, src/engine/androidBridge.ts,
+    src/utils/floatingMenuPosition.ts
+
+================================================================================
+SECTION 4: LIBRARY, FILTERING, BULK ACTIONS & CSV STUDIO
+================================================================================
+
+[F-014] Multi-View Library (Cards, Table, Compact List, Group Board)  [ACTIVE]
+  Intent:
+    Browse, filter, sort, and organize every Kind of entry (Characters,
+    Organizations, Places, Items, Concepts, etc.) with customizable saved views,
+    Kind quick-presets, cross-story entry import, and standardized filter bar.
+  UI / Code:
+    src/components/LibraryView.tsx, src/components/StandardFilterBar.tsx,
+    src/utils/librarySearch.ts, src/utils/pageMemory.ts
+
+[F-015] Library Bulk Selection Bar                                    [ACTIVE]
+  Intent:
+    Perform fast batch operations across selected entries: Send to Batch Capture,
+    bulk status/field/link updates, bulk Pin/Minor toggles, and bulk Delete.
+  UI / Code:
+    src/components/LibraryBulkBar.tsx, src/components/LibraryView.tsx
+
+[F-016] Missing-Portrait Quick Filter (Library Radar)                 [ACTIVE]
+  Intent:
+    Let users instantly isolate entries that still have no portrait image at the
+    current reading chapter so they can fill visual gaps efficiently.
+  UI / Code:
+    src/components/LibraryView.tsx (`missingPortraitOnly` filter in Filter drawer)
+  Guardrails:
+    - Filter state persists per story via `pageMemory` and clears cleanly with
+      "Reset filters".
+
+[F-017] CSV Spreadsheet Import & Export Studio                        [ACTIVE]
+  Intent:
+    Give users true spreadsheet interoperability without heavy external tools:
+    export any Kind (or All Kinds) to clean UTF-8 CSV (spoiler-safe at current
+    chapter), or import/paste CSV rows with automatic header mapping, New vs
+    Update diff preview, and choice to Apply Directly or Open in Batch Capture.
+  UI / Code:
+    src/utils/csvTableCodec.ts, src/components/CsvImportExportModal.tsx,
+    src/components/LibraryView.tsx, src/App.tsx
+  Guardrails:
+    - RFC-4180 compliant quoting/escaping with UTF-8 BOM for Excel compatibility.
+    - Export respects `story.viewChapter` (no future spoilers).
+    - Import auto-maps Name, Kind, Status, Aliases, Description, Tags, and
+      Kind-defined custom fields; existing entries match by normalized name and
+      preview as "Update" while unknown entries preview as "New".
+
+================================================================================
+SECTION 5: ENTRY SHEETS, ORGANIZATION HIERARCHY & COMPARISON
+================================================================================
+
+[F-018] Temporal Entry Sheet & Inline Editors                         [ACTIVE]
+  Intent:
+    Rich dossier for any entry showing portrait evolution, identity/rename
+    history, multi-stint affiliations, Kind fields, relations, notes, quotes,
+    chapter appearances, inline editing, entry merge, kind migration, and a
+    per-story persisted 1-tap Reverse Chronology toggle (`Oldest first` /
+    `Newest first`) that flips Events, Quotes, Notes, Field History, Stint /
+    Affiliation history, Portraits, and the embedded History Log.
+  UI / Code:
+    src/components/EntrySheetView.tsx, src/components/EntrySheetInlineEditors.tsx,
+    src/components/LogStreamList.tsx, src/utils/entrySheetFilters.ts,
+    src/utils/entryMatchHelpers.ts, src/utils/pageMemory.ts
+
+[F-019] Organization Role Hierarchy Ladder & Inline Hierarchy Mindmap [ACTIVE]
+  Intent:
+    For Kinds with Group/Organization capability (`capabilities.isGroup`), display
+    and manage internal rank ladders (default per Kind with per-organization
+    overrides), move roles up/down easily, place equal-rank roles on the same
+    tier line, add/duplicate/remove roles, and view an embedded Hierarchy Mindmap
+    directly inside the Organization sheet across desktop and mobile.
+  UI / Code:
+    src/utils/roleHierarchy.ts, src/components/RoleHierarchyComponents.tsx,
+    src/components/EntrySheetView.tsx, src/utils/kindCapabilities.ts
+  Guardrails:
+    - Only shown for Kinds where `isGroup` capability is enabled.
+    - Supports both ranked list editor and interactive visual hierarchy mindmap
+      scoped cleanly to the organization sheet.
+
+[F-020] Quick Entry Peek, Hover Previews & Command Palette (Cmd/Ctrl+K)[ACTIVE]
+  Intent:
+    Inspect any referenced entry (`@Name`, `#Faction`) in one click or hover
+    without leaving the current screen, and jump anywhere via global search.
+  UI / Code:
+    src/components/SearchPeekModal.tsx, src/components/HoverPreviewProvider.tsx,
+    src/components/ClickableFormulaText.tsx
+
+================================================================================
+SECTION 6: CHAPTER PAGES & FULL LOG STREAM
+================================================================================
+
+[F-021] Chapter Page (Journal, Cast, Timeline & Workflow Upgrades)    [ACTIVE]
+  Intent:
+    Act as a chapter reading companion: write/edit a chapter title & summary,
+    see the chapter's active cast and newly introduced entries, navigate smoothly
+    between chapters (Prev/Next plus interactive Jump-to-Chapter popover with
+    direct chapter `#` input and clickable newest-first list of logged chapters),
+    log directly at that exact chapter (`+ Log Ch X`), send the chapter's cast
+    straight to Batch Capture, and edit or delete logged statements inline
+    without hunting in Full Log.
+  UI / Code:
+    src/components/ChapterPageView.tsx, src/App.tsx
+  Guardrails:
+    - Previous / Next and Jump-to-Chapter navigation strictly respect Spoiler
+      Lock (`effectiveMaxChapter`) so users cannot step or jump past their
+      reading horizon.
+    - "+ Log Ch X" opens Capture pre-set to that exact chapter.
+    - "Open Cast in Batch (N)" pre-loads the chapter's entries into Batch Capture
+      at that exact chapter.
+    - Every logged statement supports inline Edit (opens Capture modal in edit
+      mode) and inline Delete (with confirmation + soft-delete undo).
+
+[F-022] Full Chronicle Log Stream                                     [ACTIVE]
+  Intent:
+    Complete filterable, searchable, sortable audit stream of every statement
+    logged in the story, including deleted-item recovery from the Bin.
+  UI / Code:
+    src/components/LogStreamList.tsx, src/utils/logStreamHelpers.ts
+
+================================================================================
+SECTION 7: INBOX, QUICK NOTES & THEORIES / MYSTERIES TRACKER
+================================================================================
+
+[F-023] Inbox Workspace (Proposals & Quick Notes Triage)              [ACTIVE]
+  Intent:
+    Central staging inbox for reviewing extracted Proposals (from Console, Story
+    Audit, Workspace Advisor, Batch Extract) and triaging unstructured Quick Notes
+    into entry notes, quotes, descriptions, formulas, or brand-new entries.
+  UI / Code:
+    src/components/InboxView.tsx, src/App.tsx
+
+[F-024] Theories & Mysteries Tracker (Confirm & Refute Workflow)      [ACTIVE]
+  Intent:
+    Surface every `MAYBE` (suspected) theory across the entire story (suspected
+    links/affiliations, suspected field values, aliases, renames, descriptions,
+    notes, quotes, and entries) in a dedicated Inbox tab so readers never forget
+    open mysteries—and can one-click Confirm them when revealed or Refute them
+    with an optional explanation note.
+  UI / Code:
+    src/utils/theoryTracker.ts, src/components/TheoriesTrackerPanel.tsx,
+    src/components/InboxView.tsx, src/App.tsx
+  Guardrails:
+    - Strictly spoiler-safe: only scans statements up to `story.viewChapter`.
+    - Tracks both Open Theories and Confirmed History tabs with category filters
+      and search.
+    - Confirm runs the canonical non-`MAYBE` formula at `viewChapter` (triggering
+      native `CONFIRM` promotion where applicable).
+    - Refute either runs `UNLINK` (for suspected links) or soft-deletes the
+      suspected statement, and appends a `NOTE` when the user provides a reason.
+
+================================================================================
+SECTION 8: VISUAL EXPLORATION (MINDMAP, ATLAS, GALLERY, TIMELINE, FOLIO)
+================================================================================
+
+[F-025] Interactive Relationship Mindmap                              [ACTIVE]
+  Intent:
+    Explore the story's relational graph at any chapter with force/hierarchical/
+    radial layouts, Kind/Relation filters, focus neighborhoods, adaptive label
+    LOD, zoom/pan controls, and spoiler-safe filtering.
+  UI / Code:
+    src/components/MindmapView.tsx, src/utils/mindmapLayoutEngine.ts,
+    src/utils/mindmapLabelLod.ts, src/utils/viewportZoom.ts,
+    src/utils/temporalAnalytics.ts (`shouldShowFutureNodesOnMindmap`)
+  Guardrails:
+    - Mindmap MUST hide entries with `firstSeen > story.viewChapter` by default
+      (even when `fogOfWarMode === 'off'`). Future nodes appear only when Fog of
+      War is `'dim'` (ghosted at 28% opacity) or when `showFutureEntries` is
+      explicitly enabled with Fog `'off'`.
+    - `effectiveFocusEntryId` checks `snapshotsById` so focused future entries
+      clear cleanly when scrubbing earlier than their debut chapter.
+    - Whole-map force layout positions are cached across chapter scrubs (no
+      O(N^2) force recomputation, morph animation loops, or camera fly-to loops
+      on every chapter step).
+    - Canvas redraws run imperatively via `drawCanvasRef`/`scheduleCanvasDraw`
+      (never via React tick state re-renders for layout commits, node dragging,
+      morph frames, hover edge-flow, or portrait loads), with cached CSS theme
+      tokens, adapted colors, `measureText` label widths, dot-grid pattern,
+      lossless viewport culling, and zero `backdrop-blur` readbacks over the
+      live canvas so chapter-by-chapter scrubbing stays responsive.
+
+[F-026] Atlas Interactive Maps & Character Journeys                   [ACTIVE]
+  Intent:
+    Upload custom world/region maps, place pins/regions linked to entries, and
+    visualize spoiler-safe character/party travel routes over chapters.
+  UI / Code:
+    src/components/AtlasMapView.tsx, src/components/AtlasDisplayPopover.tsx,
+    src/utils/atlasJourney.ts, src/utils/mapGeometry.ts
+
+[F-027] Visual Gallery & Missing-Portraits Radar                      [ACTIVE]
+  Intent:
+    Browse all portraits, covers, and atlas maps chronologically, inspect entry
+    portrait timelines, and use the dedicated "Missing Portraits (N)" tab to
+    upload & crop portraits for undocumented entries in one click.
+  UI / Code:
+    src/components/GalleryView.tsx, src/utils/galleryEngine.ts,
+    src/utils/listWindow.ts, src/components/PortraitModal.tsx,
+    src/data/mediaStore.ts
+  Guardrails:
+    - "Missing Portraits" tab respects `story.viewChapter` and opens the
+      Portrait upload+crop modal pre-targeted to the clicked entry.
+    - Both Missing Portraits and Media grids use progressive list windowing
+      (48 cards per page + `<ProgressiveListFooter />`) so large stories render
+      instantly.
+
+[F-028] Event Chart, Timeline Insights & Chapter/Entry Diff           [ACTIVE]
+  Intent:
+    Provide a cross-platform (desktop, tablet, mobile) four-mode Timeline
+    workspace — Chronological Feed, Horizontal Swimlanes (with mobile Cards +
+    Chart layouts), Activity Matrix, and Chapter/Entry Diff — supporting instant
+    story recap and deep temporal analysis without leaving the reader's flow.
+  UI / Code:
+    src/components/EventChartView.tsx, src/components/TimelineInsightsPanels.tsx,
+    src/utils/timelineEngine.ts, src/utils/timelineEngine.test.ts,
+    src/engine/workspaceHelpers.ts (`packLaneEvents`),
+    src/utils/temporalAnalytics.ts, src/utils/pageMemory.ts
+  Guardrails:
+    - 1-tap Reverse Chronology (`Oldest first` <-> `Newest first`, persisted per
+      story) is always visible on both desktop and mobile across all 4 views:
+      reverses Feed arcs/chapters/updates, flips Swimlanes horizontal axis +
+      ticks + arc bands + event packing + mobile lane cards, reverses Matrix
+      columns so newest periods sit beside Entry names, and orders Diff items
+      newest-first.
+    - Quick Recall Chapter Windows (`All`, `Last 1`, `Last 5`, `Last 10`,
+      `Last 25`) are always available in reading order alongside Story Arc tabs
+      (which also reverse in `desc` mode), plus `Jump to Ch` scrolling/highlight
+      and `Pinned only` focus mode when comparing entries.
+    - Feed supports `Expand all` / `Collapse all` arc sections and inline
+      `Show +N more updates` expansion per chapter; Swimlanes supports mouse
+      drag-to-pan on desktop, native touch horizontal scroll on mobile, 100%
+      zoom reset, and `Latest` jump.
+    - Matrix includes row sorting (`Most active`, `Most recent`, `Longest absent`,
+      `Name A–Z`), full visible Kind tabs, and a touch-friendly inline Cell
+      Inspector on tap/click with direct `Peek Entry` and `Open Ch X` actions.
+    - Diff supports quick span presets (`Last 1`, `Last 5`, `Last 10`,
+      `Current Arc`, `Start -> Now`) and a `Swap` control.
+
+[F-029] Folio Custom Analytics & Storyboard Dashboard                 [ACTIVE]
+  Intent:
+    Build custom folder-organized boards of charts, KPI counters, entry decks,
+    and filtered tables using a visual widget builder.
+  UI / Code:
+    src/components/FolioView.tsx, src/components/FolioCharts.tsx,
+    src/components/FolioWidgetBuilderModal.tsx, src/utils/folioEngine.ts
+
+================================================================================
+SECTION 9: CONSOLE, AUDIT, BATCH EXTRACT & ORGANIC WORKFLOW
+================================================================================
+
+[F-030] Math / Query Console, Story Audit & Batch Text Extract        [ACTIVE]
+  Intent:
+    Query the temporal database with structured queries/saved queries, run
+    automated Story Audit consistency checks, learn custom extraction phrases,
+    and batch-extract structured proposals from raw reading notes.
+  UI / Code:
+    src/components/MathConsoleView.tsx, src/components/ConsoleGuideAndBuilder.tsx,
+    src/components/AiDumpView.tsx, src/utils/mathConsoleEngine.ts,
+    src/utils/mathAdvisor.ts, src/utils/mathLearning.ts, src/engine/aiDump.ts
+
+[F-031] Organic Schema & Suggestion System                            [ACTIVE]
+  Intent:
+    Allow creating Kinds, Fields, Relations, and Capture Layouts organically
+    while capturing—never forcing rigid upfront schema design.
+  UI / Code:
+    src/utils/organicResolver.ts, src/components/OrganicSuggestionCard.tsx,
+    src/components/MiniStudioModals.tsx
+
+================================================================================
+SECTION 10: STORY STUDIO (5-HUB SETTINGS), APPEARANCE & SYNC
+================================================================================
+
+[F-032] Story Studio (5 Clean Hubs: Story, Schema, Capture, Interface, Data) [ACTIVE]
+  Intent:
+    Consolidate all story configuration, Kind/Field/Relation designers, Capture
+    layout & presets, interface/motion/overlay preferences, and import/export/
+    backup tools into 5 non-overlapping hubs with studio-wide search.
+  UI / Code:
+    src/components/SettingsDesignersView.tsx, src/components/KindFieldsEditor.tsx,
+    src/components/KindCaptureLayoutEditor.tsx, src/components/ShortcutRolesEditor.tsx,
+    src/components/StudioPresetsTab.tsx, src/components/StudioAccordionSection.tsx,
+    src/components/StudioMediaAndAtlasSections.tsx, src/utils/studioSearch.ts
+  Guardrails:
+    - Keep settings cleanly organized in the 5 hubs; do NOT reintroduce scattered
+      or duplicate settings controls across unrelated tabs.
+
+[F-033] Appearance Drawer, Palettes, Themes & Motion Controls         [ACTIVE]
+  Intent:
+    Full visual customization with Light/Dark/Sepia/custom theme modes, story
+    color palettes, adaptive contrast, typography/density, and motion/reduced-
+    motion controls across desktop and mobile navigation.
+  UI / Code:
+    src/components/AppearanceDrawer.tsx, src/components/SmartColorPicker.tsx,
+    src/components/MotionSettingsPanel.tsx, src/components/MobileGroupedBottomBar.tsx,
+    src/utils/appearancePalettes.ts, src/utils/motionEngine.ts
+
+[F-034] Cloud Sync (GitHub Vault for Stories + Google Drive for Images) [ACTIVE]
+  Intent:
+    Split sync cleanly for reliability and full image quality: structured story
+    JSON/history syncs to a GitHub repository vault, while high-resolution
+    portraits/covers/maps sync to Google Drive, exposed through a streamlined
+    Cloud Sync UI (plus JSON/ZIP/Markdown backup & storage compaction).
+  UI / Code:
+    src/components/CloudSyncModal.tsx, src/data/githubVaultService.ts,
+    src/utils/githubVaultCodec.ts, src/data/driveMediaSync.ts,
+    src/utils/driveMediaHelpers.ts, src/data/cloudSyncService.ts,
+    src/utils/cloudSyncCodec.ts, src/utils/storySyncEngine.ts,
+    src/firebaseAuth.ts, src/firebase.ts,
+    src/engine/zipBuilder.ts, src/utils/storageCompaction.ts
+  Guardrails:
+    - Keep GitHub (stories/data) and Google Drive (media/images) cleanly
+      accessible with simple one-click sync flows.
+    - GitHub Vault runtime loads with zero Firebase imports (`loadGitHubRuntime`),
+      and Google Drive OAuth uses lightweight `src/firebaseAuth.ts` without
+      pulling the Firestore SDK (`vendor-firebase-auth` split from
+      `vendor-firebase-firestore`).
+    - Never break offline-first local IndexedDB + localStorage persistence.
+    - Google Drive media download progress accurately tracks `done += 1` per
+      downloaded blob.
+
+================================================================================
+SECTION 11: STORAGE ARCHITECTURE, RESILIENCE, UNIFORMITY & PWA OFFLINE APP
+================================================================================
+
+[F-035] Per-Story IndexedDB Sharded Storage & Write-Error Guard       [ACTIVE]
+  Intent:
+    Scale cleanly to 10+ large stories without serializing the entire multi-story
+    database on every edit. Each story's slice is stored in its own IndexedDB
+    record (`stories` object store) with dirty-story fingerprinting so only
+    stories that actually changed are written. Requests `navigator.storage.persist()`
+    on boot to guard against browser eviction, and surfaces any IndexedDB or
+    `localStorage` write/quota error via a top-level alert banner with an
+    Emergency `.zip` Backup button instead of failing silently.
+  UI / Code:
+    src/data/storage.ts, src/data/mediaStore.ts, src/data/storage.test.ts,
+    src/App.tsx
+  Guardrails:
+    - Strictly backward-compatible with legacy single-blob `'database'` IndexedDB
+      records and `localStorage` fallback.
+    - Never silently swallow storage or media blob write failures.
+
+[F-036] Automatic Safety Restore Points & Bin/Snapshot Media Protection [ACTIVE]
+  Intent:
+    Protect readers against accidental cloud overwrites, GitHub pulls/merges,
+    JSON/ZIP backup imports, or large bulk/CSV imports by automatically saving the
+    last 5 local database snapshots in IndexedDB before destructive/overwrite
+    operations—plus manual one-click Restore Point creation and recovery. Both
+    automatic idle media pruning and manual "Clean Unused" protect blobs
+    referenced by active stories, 30-day Binned stories, soft-deleted media/maps,
+    and all 5 Safety Restore Points.
+  UI / Code:
+    src/data/storage.ts (`loadAllSafetySnapshotDbs`),
+    src/utils/storageCompaction.ts (`collectActiveMediaBlobKeys`),
+    src/components/StudioMediaAndAtlasSections.tsx,
+    src/hooks/useSafetySnapshots.ts,
+    src/components/SafetySnapshotsPanel.tsx,
+    src/components/SettingsDesignersView.tsx, src/App.tsx
+  Guardrails:
+    - Auto-saves a snapshot before Cloud Pull, GitHub Pull/Merge, JSON/ZIP Backup
+      Import, and multi-line Bulk/CSV Import.
+    - Retains the 5 most recent snapshots automatically; Restore & Delete require
+      `<ConfirmDialog />` confirmation.
+    - NEVER prune media blobs still referenced by any binned item (within 30-day
+      retention) or any stored Safety Restore Point.
+
+[F-037] Uniform UI Primitives & Progressive List Windowing            [ACTIVE]
+  Intent:
+    Keep modals, confirmations, empty states, filter bars, and large lists
+    visually and behaviorally consistent across the entire app (focus traps,
+    Escape handling, reduced motion, predictable spacing, and instant render).
+  UI / Code:
+    src/components/UiPrimitives.tsx (`ModalSheet`, `ConfirmDialog`, `EmptyState`,
+    `ProgressiveListFooter`), src/components/StandardFilterBar.tsx,
+    src/utils/listWindow.ts, src/utils/listWindow.test.ts,
+    src/components/TheoriesTrackerPanel.tsx, src/components/InboxView.tsx,
+    src/components/GalleryView.tsx, src/App.tsx
+  Guardrails:
+    - Prefer `ModalSheet`, `ConfirmDialog`, `EmptyState`, `StandardFilterBar`,
+      and `ProgressiveListFooter` over ad-hoc fixed overlays or custom empty boxes.
+
+[F-038] Progressive Web App (PWA) Offline Support & In-App Install    [ACTIVE]
+  Intent:
+    Allow Chronicle to be installed on desktop, Android, and iOS home screens
+    as a standalone offline-first app with cached app shell, offline indicator,
+    and platform-aware install flow (native Chromium install prompt + iOS Safari
+    "Add to Home Screen" guide).
+  UI / Code:
+    vite.config.ts (`VitePWA`), index.html, src/main.tsx (`registerSW`),
+    src/hooks/usePWAInstall.ts, src/components/PWAControls.tsx
+    (`PWAInstallButton`, `OfflineIndicator`), public/icon.svg,
+    public/apple-touch-icon.png, public/pwa-192x192.png,
+    public/pwa-512x512.png, public/pwa-maskable-512x512.png
+  Guardrails:
+    - Manifest must retain `id`, `name`, `short_name` (<= 12 chars),
+      `start_url: '/'`, `scope: '/'`, `display: 'standalone'`, 192/512 PNG icons,
+      padded maskable 512 PNG icon, and PNG `apple-touch-icon`.
+    - `PWAInstallButton` is visible in the top header (desktop & mobile) and
+      Story Studio → Data when installable, and hides automatically once installed.
+
+[F-039] Unified Automated Unit Test Suite (`npm test`)                [ACTIVE]
+  Intent:
+    Verify core pure engines (formula compiler, multi-stint resolver, CSV codec,
+    sharded storage & snapshot retention, progressive list windowing, role
+    hierarchies, theories tracker, cloud/GitHub codecs, etc.) in one command
+    before every release.
+  UI / Code:
+    package.json (`"test"` script), src/data/*.test.ts, src/engine/*.test.ts,
+    src/utils/*.test.ts
+
+[F-040] Portable Complete `.zip` Backups, Single-Story Export/Merge & Obsidian Vault [ACTIVE]
+  Intent:
+    Give long-term storytellers true zero-lock-in ownership and lossless backups:
+    (1) Complete `.zip` Backup storing `database.json` + raw binary `media/*`
+    blobs (no base64 bloat, CRC-32 verified on import);
+    (2) Single-Story `.zip` (with images) and `.json` export + non-destructive
+    merge-import into an existing library (with full ID & `blobKey` remapping on
+    collision so other stories are never wiped);
+    (3) Multi-file spoiler-safe Obsidian Vault `.zip` (`README.md`, `<Kind>/<Entry>.md`
+    with YAML frontmatter, scalar + list fields, quotes, notes, timeline,
+    `[[wikilinks]]`, `Chapters/<Unit>.md`, `Notes/Story Notes.md`) plus enriched
+    single-file Markdown export;
+    (4) Honest JSON export labeling (`Text only` vs `.zip` with all images).
+  UI / Code:
+    src/engine/zipBuilder.ts (`buildZipArchive`, `parseZipArchive`),
+    src/utils/backupArchive.ts, src/utils/backupArchive.test.ts,
+    src/data/storyFactory.ts (`exportStoryMarkdown`),
+    src/components/DatabaseHealthAndBackupPanel.tsx,
+    src/components/SettingsDesignersView.tsx, src/App.tsx
+  Guardrails:
+    - Importing a single-story `.zip`/`.json` bundle MUST merge without wiping
+      unrelated stories in the user's library.
+    - Always save a Safety Restore Point before importing a backup or story.
+
+[F-041] Versioned Schema Migration, Database Health Check & Auto-Repair [ACTIVE]
+  Intent:
+    Guarantee long-term forward/backward durability across future app updates.
+    Every database load and JSON/ZIP import runs through a centralized versioned
+    migration & normalization pipeline (`CURRENT_DB_SCHEMA_VERSION = 4`) that
+    repairs orphan entries, deduplicates colliding IDs, normalizes missing
+    arrays/settings, and fixes dangling `activeStoryId` pointers without wiping
+    user data (even if a future schema version is opened). Story Studio → Data
+    exposes a Backup Peace-of-Mind indicator (`lastBackupAt` / `lastBackupFormat`),
+    browser storage persistence & quota status, live `Run Health Check` verifying
+    records and IndexedDB media blobs, and one-click `Auto-Repair Now`.
+  UI / Code:
+    src/utils/dbMigrationAndHealth.ts, src/utils/dbMigrationAndHealth.test.ts,
+    src/components/DatabaseHealthAndBackupPanel.tsx, src/data/storage.ts,
+    src/types/chronicle.ts (`lastBackupAt`, `lastBackupFormat`), src/App.tsx
+  Guardrails:
+    - Never wipe or reset a user's database when encountering an older or newer
+      schema version; normalize and preserve all records.
+
+[F-042] Soft-Deleted Kinds & Automatic Kind Recovery on Entry Restore [ACTIVE]
+  Intent:
+    Prevent permanent data loss when deleting a Kind along with its entries.
+    Deleting a Kind with "Delete entries too" soft-deletes the Kind
+    (`Kind.deletedAt`) instead of hard-deleting it, hides soft-deleted Kinds
+    from active workspace UI (`storyKinds`), displays a restore hint in the
+    Recycle Bin, and automatically restores the Kind if any binned entry of that
+    Kind is restored. `compactDatabase` only purges expired soft-deleted Kinds
+    once zero entries still reference them.
+  UI / Code:
+    src/types/chronicle.ts (`Kind.deletedAt`), src/utils/storageCompaction.ts,
+    src/components/SettingsDesignersView.tsx, src/App.tsx
+
+[F-043] Lossless Same-Story Offline Sync Conflict Merge               [ACTIVE]
+  Intent:
+    Prevent offline work loss when two devices (e.g., PC and Phone) both edit
+    the same story offline before syncing. Instead of discarding the older
+    device's entire story copy, `reconcileDatabasesForSync` performs op-level
+    `LogOp` union (respecting tombstones/edits) and record-level merging across
+    entries, kinds, relation types, notes, media, story maps, and layouts.
+  UI / Code:
+    src/utils/storySyncEngine.ts (`reconcileDatabasesForSync`),
+    src/utils/storySyncEngine.test.ts
+
+[F-044] Standalone Spoiler-Safe HTML Dossier Image Inlining           [ACTIVE]
+  Intent:
+    Ensure exported single-entry spoiler-safe `.html` dossiers remain fully
+    self-contained offline when opened later by converting ephemeral `blob:`
+    portrait URLs into inline `data:image/` URLs and rejecting unportable raw
+    `blob:` references.
+  UI / Code:
+    src/utils/spoilerSafeExport.ts, src/components/EntrySheetView.tsx,
+    src/components/SearchPeekModal.tsx, src/utils/backupArchive.test.ts
+
+[F-045] Subtle, Dismissible Backup / Sync Reminder Nudge              [ACTIVE]
+  Intent:
+    Protect long-term storytellers from losing weeks of edits without nagging
+    new or synced readers. Tracks real story edits (`commitDb`) in localStorage
+    and shows a calm, low-profile dismissible strip on Story Overview only once
+    `editsSinceBackup >= 25` OR (`>= 14 days` since last backup/sync with `>= 5`
+    new edits), offering one-click `Download .zip`, `Cloud Sync`, and a 7-day
+    `Remind later` snooze. Automatically resets whenever a `.zip`/`.json` backup
+    is downloaded or Cloud Sync / GitHub Vault completes a sync.
+  UI / Code:
+    src/utils/backupNudge.ts, src/utils/backupNudge.test.ts,
+    src/utils/storageKeys.ts, src/components/StoryOverviewView.tsx, src/App.tsx
+  Guardrails:
+    - Never show for brand-new readers (0 edits), recently backed-up/synced
+      users, or during an active 7-day snooze window.
+
+[F-046] Desktop Keyboard Shortcuts & Cheat Sheet Modal (`?`)          [ACTIVE]
+  Intent:
+    Speed up desktop reading and logging with deterministic global shortcuts:
+    `[` / `]` (step chapter `-1` / `+1`, respecting Spoiler Lock),
+    `Shift+[` / `Shift+]` (`-10` / `+10`), `C` (open Quick Capture at current
+    chapter), `Alt+Left` / `Alt+Right` (history Back/Forward), `?` (open
+    `<KeyboardShortcutsModal />`), plus existing `Cmd/Ctrl+K` (Search) and
+    `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` (Undo/Redo). Automatically pauses
+    single-key shortcuts when typing inside inputs/textareas/selects/editable
+    fields or when any blocking modal/drawer is open, and surfaces a subtle
+    desktop-only `Shortcuts (?)` trigger in the sidebar archival footer.
+  UI / Code:
+    src/utils/keyboardShortcuts.ts, src/utils/keyboardShortcuts.test.ts,
+    src/components/KeyboardShortcutsModal.tsx, src/App.tsx
+  Guardrails:
+    - Never hijack typing inside editable elements or step past Spoiler Lock.
+
+
+================================================================================
+SECTION 12: EXPLICITLY DECLINED / OUT-OF-SCOPE FEATURES
+================================================================================
+
+[F-901] Standalone HTML Wiki / Printable Single-Sheet Export          [DEFERRED]
+  Intent / Decision:
+    Proposed during brainstorming; user explicitly declined ("dont care about
+    the 6"). Do not add unless the user asks for it later.
+================================================================================

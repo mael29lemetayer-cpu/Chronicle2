@@ -10,8 +10,10 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Filter,
   GitBranch,
+  ImageOff,
   Inbox,
   Layers,
   LayoutGrid,
@@ -55,6 +57,8 @@ import {
   type SearchableSelectOption,
 } from './SearchablePickers';
 import { LibraryBulkBar } from './LibraryBulkBar';
+import { CsvImportExportModal } from './CsvImportExportModal';
+import type { BatchEntryDraft } from '../engine/workspaceHelpers';
 import { SearchInput } from './UiPrimitives';
 import { InlineStylePopover } from './SmartColorPicker';
 import { adaptColorForTheme, getBadgeSurfaceStyle } from '../utils/appearancePalettes';
@@ -85,6 +89,7 @@ interface LibraryViewProps {
   onOpenCaptureBlank: () => void;
   onOpenCaptureCreateKind?: (kindId: string | null) => void;
   onSendEntriesToBatch?: (entryIds: string[]) => void;
+  onOpenDraftsInBatch?: (drafts: BatchEntryDraft[], chapter: UnitNumber) => void;
   onRunBulkFormulas?: (script: string, chapter: UnitNumber) => void;
   onBulkTogglePin?: (entryIds: string[]) => void;
   onBulkToggleMinor?: (entryIds: string[]) => void;
@@ -116,6 +121,7 @@ interface PersistedLibraryPrefs {
   hideInactive: boolean;
   hideMinor: boolean;
   pinnedOnly: boolean;
+  missingPortraitOnly?: boolean;
 }
 
 const DEFAULT_LIBRARY_PREFS: PersistedLibraryPrefs = {
@@ -126,6 +132,7 @@ const DEFAULT_LIBRARY_PREFS: PersistedLibraryPrefs = {
   hideInactive: false,
   hideMinor: false,
   pinnedOnly: false,
+  missingPortraitOnly: false,
 };
 
 export function LibraryView({
@@ -145,6 +152,7 @@ export function LibraryView({
   onOpenCaptureBlank,
   onOpenCaptureCreateKind,
   onSendEntriesToBatch,
+  onOpenDraftsInBatch,
   onRunBulkFormulas,
   onBulkTogglePin,
   onBulkToggleMinor,
@@ -208,6 +216,7 @@ export function LibraryView({
   const [newViewName, setNewViewName] = useState('');
   const [fetchOpen, setFetchOpen] = useState(false);
   const [fetchQuery, setFetchQuery] = useState('');
+  const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [fetchSelectedId, setFetchSelectedId] = useState<string>('');
   const [showBuiltinKindStarters, setShowBuiltinKindStarters] = useState(false);
   const [fetchTargetKindId, setFetchTargetKindId] = useState<string>('');
@@ -304,7 +313,16 @@ export function LibraryView({
     effectiveSearchPrefs.matchStyle !== DEFAULT_LIBRARY_SEARCH_PREFS.matchStyle ||
     effectiveSearchPrefs.orderMode !== DEFAULT_LIBRARY_SEARCH_PREFS.orderMode;
 
-  const { sortMode, groupBy, viewStyle, hideTheories, hideInactive, hideMinor, pinnedOnly } = prefs;
+  const {
+    sortMode,
+    groupBy,
+    viewStyle,
+    hideTheories,
+    hideInactive,
+    hideMinor,
+    pinnedOnly,
+    missingPortraitOnly = false,
+  } = prefs;
   const compactRows = viewStyle === 'compact';
   const patchPrefs = (patch: Partial<PersistedLibraryPrefs>) =>
     setPrefs((prev) => ({ ...prev, ...patch }));
@@ -331,12 +349,19 @@ export function LibraryView({
       ...prev,
       pinnedOnly: typeof v === 'function' ? v(prev.pinnedOnly) : v,
     }));
+  const setMissingPortraitOnly = (v: boolean | ((p: boolean) => boolean)) =>
+    setPrefs((prev) => ({
+      ...prev,
+      missingPortraitOnly:
+        typeof v === 'function' ? v(Boolean(prev.missingPortraitOnly)) : v,
+    }));
 
   const activeFilterCount =
     (pinnedOnly ? 1 : 0) +
     (hideTheories ? 1 : 0) +
     (hideInactive ? 1 : 0) +
-    (hideMinor ? 1 : 0);
+    (hideMinor ? 1 : 0) +
+    (missingPortraitOnly ? 1 : 0);
 
   const visibleKinds = useMemo(
     () => kinds.filter((k) => !k.hiddenInLibrary).sort((a, b) => a.sort - b.sort),
@@ -446,33 +471,39 @@ export function LibraryView({
   }, [effectiveSearchPrefs.scope, notes, story.id, story.viewChapter]);
 
   // Filter & rank visible snapshots (title-first by default, configurable via persisted search settings)
-  const filteredSnapshots = useMemo(
-    () =>
-      filterAndRankLibrarySnapshots({
-        snapshots: allSnapshots,
-        selectedKindId,
-        hideInactive,
-        hideMinor,
-        pinnedOnly,
-        filterText,
-        searchPrefs: effectiveSearchPrefs,
-        sortMode,
-        viewChapter: story.viewChapter,
-        noteTextsByEntryId,
-      }),
-    [
-      allSnapshots,
+  const filteredSnapshots = useMemo(() => {
+    const base = filterAndRankLibrarySnapshots({
+      snapshots: allSnapshots,
       selectedKindId,
       hideInactive,
       hideMinor,
       pinnedOnly,
       filterText,
-      effectiveSearchPrefs,
+      searchPrefs: effectiveSearchPrefs,
       sortMode,
-      story.viewChapter,
+      viewChapter: story.viewChapter,
       noteTextsByEntryId,
-    ],
-  );
+    });
+    if (!missingPortraitOnly) return base;
+    return base.filter((snap) => {
+      if (!snap.pictureId) return true;
+      const m = mediaById.get(snap.pictureId);
+      return !m || m.deletedAt !== null;
+    });
+  }, [
+    allSnapshots,
+    selectedKindId,
+    hideInactive,
+    hideMinor,
+    pinnedOnly,
+    missingPortraitOnly,
+    mediaById,
+    filterText,
+    effectiveSearchPrefs,
+    sortMode,
+    story.viewChapter,
+    noteTextsByEntryId,
+  ]);
 
   // Grouping logic (respects Ladder ordering!)
   const groupedSections = useMemo(() => {
@@ -1428,6 +1459,16 @@ export function LibraryView({
               </button>
             )}
 
+            <button
+              type="button"
+              onClick={() => setCsvModalOpen(true)}
+              title="Import or export entries as CSV spreadsheet"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)] hover:border-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              CSV
+            </button>
+
             {otherStoryEntries.length > 0 && kinds.length > 0 && onFetchEntryFromStory && (
               <button
                 type="button"
@@ -1507,6 +1548,22 @@ export function LibraryView({
               Hide minor
             </button>
 
+            {story.features.pictures && (
+              <button
+                type="button"
+                onClick={() => setMissingPortraitOnly((v) => !v)}
+                aria-pressed={missingPortraitOnly}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  missingPortraitOnly
+                    ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)] font-medium'
+                    : 'border-[var(--border)] bg-[var(--canvas)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <ImageOff className="w-3 h-3" />
+                Missing portrait
+              </button>
+            )}
+
             {activeFilterCount > 0 && (
               <button
                 type="button"
@@ -1515,6 +1572,7 @@ export function LibraryView({
                   setHideTheories(false);
                   setHideInactive(false);
                   setHideMinor(false);
+                  setMissingPortraitOnly(false);
                 }}
                 className="ml-auto text-xs text-[var(--accent)] hover:underline cursor-pointer"
               >
@@ -2513,6 +2571,20 @@ export function LibraryView({
           </div>
         </div>
       )}
+
+      <CsvImportExportModal
+        open={csvModalOpen}
+        story={story}
+        kinds={kinds}
+        relationTypes={relationTypes}
+        entries={entries}
+        allSnapshots={allSnapshots}
+        index={index}
+        initialKindId={selectedKindId}
+        onApplyFormulas={(script, ch) => onRunBulkFormulas?.(script, ch)}
+        onOpenDraftsInBatch={onOpenDraftsInBatch}
+        onClose={() => setCsvModalOpen(false)}
+      />
     </div>
   );
 }

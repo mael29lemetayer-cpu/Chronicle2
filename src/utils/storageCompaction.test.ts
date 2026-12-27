@@ -153,16 +153,26 @@ function makeMinimalDb(): ChronicleDatabase {
   };
 }
 
-test('collectActiveMediaBlobKeys returns only live media and storyMap keys from active stories', () => {
+test('collectActiveMediaBlobKeys protects active and binned blobs until expired items are compacted', () => {
   const db = makeMinimalDb();
-  const keys = collectActiveMediaBlobKeys(db);
-  assert.deepEqual(
-    Array.from(keys).sort(),
-    ['cover_active', 'map_blob_1', 'portrait_live'],
-  );
-  assert.equal(keys.has('portrait_expired'), false);
-  assert.equal(keys.has('cover_deleted_story'), false);
-  assert.equal(keys.has('map_blob_expired'), false);
+  const keysBefore = collectActiveMediaBlobKeys(db);
+  // Before compaction, even binned/soft-deleted items are protected so 30-day Bin restore keeps images intact
+  assert.deepEqual(Array.from(keysBefore).sort(), [
+    'cover_active',
+    'cover_deleted_story',
+    'map_blob_1',
+    'map_blob_expired',
+    'portrait_expired',
+    'portrait_live',
+  ]);
+
+  // After compactDatabase purges items older than 30 days, only live/retained blobs remain protected
+  const res = compactDatabase(db, 1_750_000_000_000);
+  const keysAfter = collectActiveMediaBlobKeys(res.db);
+  assert.deepEqual(Array.from(keysAfter).sort(), ['cover_active', 'map_blob_1', 'portrait_live']);
+  assert.equal(keysAfter.has('portrait_expired'), false);
+  assert.equal(keysAfter.has('cover_deleted_story'), false);
+  assert.equal(keysAfter.has('map_blob_expired'), false);
 });
 
 test('compactDatabase purges expired bin items, strips duplicate media/map base64 dataUrls, and is idempotent', () => {

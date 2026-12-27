@@ -5,7 +5,9 @@ import {
   BookOpen,
   CalendarRange,
   ChevronRight,
+  Cloud,
   Compass,
+  Download,
   Eye,
   EyeOff,
   GitBranch,
@@ -15,12 +17,14 @@ import {
   Map as MapIcon,
   Pin,
   Plus,
+  ShieldCheck,
   Shuffle,
   Sparkles,
   Trash2,
   TrendingUp,
   Unlock,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   CompiledStoryIndex,
@@ -46,6 +50,7 @@ import { FolioWidgetBody } from './FolioCharts';
 import { EntryAvatar, KindIcon } from './KindIcon';
 import { useHoverPreview } from './HoverPreviewProvider';
 import { loadMediaBlob } from '../data/mediaStore';
+import type { BackupNudgeEvaluation } from '../utils/backupNudge';
 
 interface StoryOverviewViewProps {
   story: Story;
@@ -66,6 +71,10 @@ interface StoryOverviewViewProps {
   onUploadStoryCover: (file: File) => void;
   onRemoveStoryCover: () => void;
   onOpenCompareDiff: () => void;
+  backupNudge?: BackupNudgeEvaluation | null;
+  onDownloadFullZipBackup?: () => void;
+  onOpenCloudSync?: () => void;
+  onDismissBackupNudge?: () => void;
 }
 
 export function StoryOverviewView({
@@ -87,6 +96,10 @@ export function StoryOverviewView({
   onUploadStoryCover,
   onRemoveStoryCover,
   onOpenCompareDiff,
+  backupNudge,
+  onDownloadFullZipBackup,
+  onOpenCloudSync,
+  onDismissBackupNudge,
 }: StoryOverviewViewProps) {
   const ws = useMemo(() => getEffectiveWorkspaceSettings(story), [story]);
   const [lookback, setLookback] = useState<number>(ws.recapLookbackChapters || 5);
@@ -375,6 +388,56 @@ export function StoryOverviewView({
           </div>
         </div>
       </section>
+
+      {/* Subtle, dismissible Backup / Sync Nudge (only shown after sustained unsaved edits or stale backup) */}
+      {backupNudge?.shouldShow && (
+        <aside
+          aria-label="Backup reminder"
+          data-testid="backup-nudge-banner"
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldCheck className="w-4 h-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-xs font-semibold text-[var(--ink)]">{backupNudge.headline}</p>
+              <p className="text-xs text-[var(--ink-muted)] leading-relaxed">{backupNudge.detail}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0 sm:pl-2">
+            {onDownloadFullZipBackup && (
+              <button
+                type="button"
+                onClick={onDownloadFullZipBackup}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                Download .zip
+              </button>
+            )}
+            {onOpenCloudSync && (
+              <button
+                type="button"
+                onClick={onOpenCloudSync}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--canvas)] text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                Cloud Sync
+              </button>
+            )}
+            {onDismissBackupNudge && (
+              <button
+                type="button"
+                onClick={onDismissBackupNudge}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                title="Snooze this reminder for 7 days"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                Remind later
+              </button>
+            )}
+          </div>
+        </aside>
+      )}
 
       {/* 2. Chapter Cast Strip ("Who's in this chapter?") */}
       {ws.overviewWidgets.chapterCast && (

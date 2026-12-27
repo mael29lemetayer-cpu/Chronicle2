@@ -30,7 +30,7 @@ interface ChapterSliderBarProps {
   onStepSpoilerLock?: (delta: number) => void;
 }
 
-export function ChapterSliderBar({
+export const ChapterSliderBar = React.memo(function ChapterSliderBar({
   story,
   index,
   onChangeViewChapter,
@@ -87,7 +87,7 @@ export function ChapterSliderBar({
 
   if (collapsed) {
     return (
-      <div className="border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm px-4 py-1.5 flex items-center justify-between text-xs shadow-[0_-2px_10px_rgba(0,0,0,0.03)]">
+      <div className="border-t border-[var(--border)] bg-[var(--surface)]/95 px-4 py-1.5 flex items-center justify-between text-xs shadow-[0_-2px_10px_rgba(0,0,0,0.03)]">
         <button
           type="button"
           onClick={() => setCollapsed(false)}
@@ -269,11 +269,16 @@ export function ChapterSliderBar({
               <button
                 type="button"
                 onClick={() => onOpenChapterPage(story.viewChapter)}
+                aria-label={
+                  chapterJournal
+                    ? `${chapterJournal.title} (${story.vocabulary.unitSingular} ${story.viewChapter} page)`
+                    : `Open ${story.vocabulary.unitSingular} ${story.viewChapter} page`
+                }
                 className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] hover:text-[var(--ink)] min-w-0 max-w-[140px] sm:max-w-[240px] transition-colors cursor-pointer"
                 title={`Open ${story.vocabulary.unitSingular} ${story.viewChapter} page`}
               >
                 <BookOpen className="w-3.5 h-3.5 shrink-0 text-[var(--ink-muted)]" />
-                <span className={`truncate ${spoilerLocked ? 'hidden sm:inline' : ''}`}>
+                <span className={`truncate ${spoilerLocked || !isAtLatest ? 'hidden sm:inline' : ''}`}>
                   {chapterJournal
                     ? chapterJournal.title
                     : `Open ${story.vocabulary.unitSingular.toLowerCase()} page`}
@@ -430,5 +435,5 @@ export function ChapterSliderBar({
       </div>
     </section>
   );
-}
+});
 

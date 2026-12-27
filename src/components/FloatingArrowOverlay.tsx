@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CapturePreset,
   CompiledStoryIndex,
   Entry,
   ExecutionPlan,
@@ -24,6 +25,8 @@ import type {
   Story,
   UnitNumber,
 } from '../types/chronicle';
+import type { OrganicActions } from '../utils/organicResolver';
+import type { CompressedImageResult } from '../data/mediaStore';
 import { formatUnitLabel, normalizeName } from '../engine/normalize';
 import { getEntrySnapshot, getVisibleEntrySnapshots } from '../engine/storyIndex';
 import { sanitizeOverlayHexColor } from '../engine/androidBridge';
@@ -244,6 +247,20 @@ interface FloatingArrowOverlayProps {
   onOpenDumpInApp: () => void;
   onOpenEntryInApp: (entryId: string) => void;
   onOpenOverlaySettings: () => void;
+  onOpenPortraitModal?: (entryId: string, chapter: UnitNumber) => void;
+  onAttachBatchPortraits?: (
+    items: Array<{
+      kindId: string;
+      name: string;
+      file: File;
+      caption: string;
+      chapter: UnitNumber;
+      cropped?: CompressedImageResult;
+    }>,
+  ) => void;
+  capturePresets?: CapturePreset[];
+  onSaveCapturePresets?: (presets: CapturePreset[]) => void;
+  organicActions?: OrganicActions;
   standaloneWindow?: boolean;
   onCollapseStandalone?: () => void;
   onOpenFullApp?: () => void;
@@ -274,6 +291,11 @@ export function FloatingArrowOverlay({
   onOpenDumpInApp,
   onOpenEntryInApp,
   onOpenOverlaySettings,
+  onOpenPortraitModal,
+  onAttachBatchPortraits,
+  capturePresets,
+  onSaveCapturePresets,
+  organicActions,
   standaloneWindow = false,
   onCollapseStandalone,
   onOpenFullApp,
@@ -285,6 +307,30 @@ export function FloatingArrowOverlay({
   const [searchQuery, setSearchQuery] = useState('');
   const [peekEntryId, setPeekEntryId] = useState<string | null>(null);
   const [showOverflow, setShowOverflow] = useState(false);
+
+  // Dismiss expanded overlay drawer with Escape unless a modal dialog sits above it
+  useEffect(() => {
+    if (!expanded || standaloneWindow) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (peekEntryId) {
+        setPeekEntryId(null);
+        return;
+      }
+      if (showSearch) {
+        setShowSearch(false);
+        return;
+      }
+      if (showOverflow) {
+        setShowOverflow(false);
+        return;
+      }
+      setExpanded(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [expanded, standaloneWindow, peekEntryId, showSearch, showOverflow]);
 
   // Dragging state for edge arrow
   const draggingRef = useRef(false);
@@ -643,6 +689,12 @@ export function FloatingArrowOverlay({
             onSaveQuickNote={onSaveQuickNote}
             onCreateRelationInline={onCreateRelationInline}
             onLinkIdentity={onLinkIdentity}
+            onOpenEntry={onOpenEntryInApp}
+            onOpenPortraitModal={onOpenPortraitModal}
+            onAttachBatchPortraits={onAttachBatchPortraits}
+            capturePresets={capturePresets}
+            onSaveCapturePresets={onSaveCapturePresets}
+            organicActions={organicActions}
           />
         ) : (
           <div className="flex flex-col gap-3">

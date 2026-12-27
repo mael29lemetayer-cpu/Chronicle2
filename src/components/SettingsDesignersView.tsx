@@ -39,6 +39,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import type { SafetySnapshotMeta } from '../data/storage';
+import { SafetySnapshotsPanel } from './SafetySnapshotsPanel';
+import { DatabaseHealthAndBackupPanel } from './DatabaseHealthAndBackupPanel';
+import { PWAInstallButton } from './PWAControls';
 import type {
   ChronicleDatabase,
   CompiledStoryIndex,
@@ -110,17 +114,20 @@ import {
 } from './StudioMediaAndAtlasSections';
 import { extractRelationPreset, type OrganicActions } from '../utils/organicResolver';
 import { getEffectiveWorkspaceSettings } from '../utils/temporalAnalytics';
+import { getRemainingBinDays } from '../utils/storySyncEngine';
 import { SearchInput } from './UiPrimitives';
 import type { CapturePreset } from '../types/chronicle';
+import {
+  resolveStudioRoute,
+  searchStudioSettings,
+  STUDIO_HUB_META,
+  type SchemaSubTab,
+  type SettingsTab,
+  type StudioHub,
+} from '../utils/studioSearch';
+import { RoleLadderEditor } from './RoleHierarchyComponents';
 
-export type SettingsTab =
-  | 'story'
-  | 'kinds'
-  | 'relations'
-  | 'presets'
-  | 'templates'
-  | 'bin'
-  | 'appearance';
+export type { SettingsTab, StudioHub, SchemaSubTab };
 
 import { SmartColorPicker } from './SmartColorPicker';
 import { StoryAppearancePanel } from './AppearanceDrawer';
@@ -157,13 +164,22 @@ interface SettingsDesignersViewProps {
   onUpdateTemplate?: (templateId: string, patch: { name: string; description: string }) => void;
   onDeleteTemplate: (templateId: string) => void;
   onExportFullJson: () => void;
+  onExportFullZip?: () => void;
+  onExportSingleStoryZip?: () => void;
+  onExportSingleStoryJson?: () => void;
   onImportFullJson: (jsonText: string) => void;
+  onImportBackupFile?: (file: File) => void;
   onExportObsidianMarkdown: () => void;
+  onExportObsidianVaultZip?: () => void;
+  onRepairDatabase?: () => void;
   onLoadScaleFixture: () => void;
   onRestoreStatement: (statementId: string) => void;
   onRestoreEntry: (entryId: string) => void;
   onRestoreNote: (noteId: string) => void;
   onPurgeBin: () => void;
+  onRestoreStory?: (storyId: string) => void;
+  onPurgeStory?: (storyId: string) => void;
+  onPurgeAllDeletedStories?: () => void;
   onUpdateSettings: (patch: Partial<ChronicleDatabase['settings']>) => void;
   onSaveCapturePresets?: (presets: CapturePreset[]) => void;
   onOpenCaptureCreateKind?: (kindId: string) => void;
@@ -173,6 +189,10 @@ interface SettingsDesignersViewProps {
   onOpenCloudSync?: () => void;
   cloudUserEmail?: string | null;
   cloudSyncStatusLabel?: string;
+  safetySnapshots?: SafetySnapshotMeta[];
+  onCreateSafetySnapshot?: () => Promise<void>;
+  onRestoreSafetySnapshot?: (snapshotId: string) => Promise<void>;
+  onDeleteSafetySnapshot?: (snapshotId: string) => Promise<void>;
 }
 
 const COLORS = [
@@ -254,13 +274,22 @@ export function SettingsDesignersView({
   onUpdateTemplate,
   onDeleteTemplate,
   onExportFullJson,
+  onExportFullZip,
+  onExportSingleStoryZip,
+  onExportSingleStoryJson,
   onImportFullJson,
+  onImportBackupFile,
   onExportObsidianMarkdown,
+  onExportObsidianVaultZip,
+  onRepairDatabase,
   onLoadScaleFixture,
   onRestoreStatement,
   onRestoreEntry,
   onRestoreNote,
   onPurgeBin,
+  onRestoreStory,
+  onPurgeStory,
+  onPurgeAllDeletedStories,
   onUpdateSettings,
   onSaveCapturePresets,
   onOpenCaptureCreateKind,
@@ -270,12 +299,21 @@ export function SettingsDesignersView({
   onOpenCloudSync,
   cloudUserEmail,
   cloudSyncStatusLabel,
+  safetySnapshots = [],
+  onCreateSafetySnapshot,
+  onRestoreSafetySnapshot,
+  onDeleteSafetySnapshot,
 }: SettingsDesignersViewProps) {
-  const [tab, setTab] = useState<SettingsTab>(() => {
-    if (initialTab !== 'story') return initialTab;
+  const initialResolved = resolveStudioRoute(initialTab);
+  const [hub, setHub] = useState<StudioHub>(() => {
+    if (initialTab !== 'story') return initialResolved.hub;
     const saved = loadStoryPageMemory(story.id).settingsTab as SettingsTab | undefined;
-    return saved ?? initialTab;
+    return saved ? resolveStudioRoute(saved).hub : initialResolved.hub;
   });
+  const [schemaSub, setSchemaSub] = useState<SchemaSubTab>(
+    () => initialResolved.schemaSub ?? 'kinds',
+  );
+  const [studioSearch, setStudioSearch] = useState('');
   const prevInitialTabRef = useRef<SettingsTab>(initialTab);
   const [kindsSearchQuery, setKindsSearchQuery] = useState('');
   const [relationsSearchQuery, setRelationsSearchQuery] = useState('');
@@ -286,8 +324,12 @@ export function SettingsDesignersView({
   const [savedTemplatesSearchQuery, setSavedTemplatesSearchQuery] = useState('');
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     'story:vocab': true,
+    'story-workspace-reading': true,
+    'capture:presets': true,
     'app:theme': true,
-    'app:motion': true,
+    'app:motion': false,
+    'tpl:templates': true,
+    ...(initialResolved.sectionKey ? { [initialResolved.sectionKey]: true } : {}),
   });
   const isSectionOpen = (key: string) => Boolean(openSections[key]);
   const toggleSection = (key: string, next?: boolean) =>
@@ -298,6 +340,14 @@ export function SettingsDesignersView({
       for (const k of keys) next[k] = open;
       return next;
     });
+  const setTab = (nextTab: SettingsTab) => {
+    const resolved = resolveStudioRoute(nextTab);
+    setHub(resolved.hub);
+    if (resolved.schemaSub) setSchemaSub(resolved.schemaSub);
+    if (resolved.sectionKey) {
+      setOpenSections((prev) => ({ ...prev, [resolved.sectionKey!]: true }));
+    }
+  };
   useEffect(() => {
     if (prevInitialTabRef.current !== initialTab) {
       prevInitialTabRef.current = initialTab;
@@ -305,8 +355,8 @@ export function SettingsDesignersView({
     }
   }, [initialTab]);
   useEffect(() => {
-    saveStoryPageMemoryPatch(story.id, { settingsTab: tab });
-  }, [story.id, tab]);
+    saveStoryPageMemoryPatch(story.id, { settingsTab: hub });
+  }, [story.id, hub]);
 
   // --- Story Tab State ---
   const [arcName, setArcName] = useState('');
@@ -456,6 +506,14 @@ export function SettingsDesignersView({
     () => db.notes.filter((n) => n.storyId === story.id && n.deletedAt !== null),
     [db.notes, story.id],
   );
+  const deletedStories = useMemo(
+    () =>
+      db.stories
+        .filter((s) => s.deletedAt !== null)
+        .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+    [db.stories],
+  );
+  const [confirmPurgeStoryId, setConfirmPurgeStoryId] = useState<string | null>(null);
 
   // Active link counts per relation type (for Reassign-or-Archive wizard & Matrix)
   const activeLinkCountsByRel = useMemo(() => {
@@ -921,69 +979,116 @@ export function SettingsDesignersView({
     );
   }, [kinds, kindsSearchQuery]);
 
-  const deletedCount = deletedEntries.length + deletedStatements.length + deletedNotes.length;
+  const deletedCount =
+    deletedEntries.length + deletedStatements.length + deletedNotes.length + deletedStories.length;
   const presetsCount = (story.capturePresets ?? []).length;
+  const studioSearchResults = useMemo(() => searchStudioSettings(studioSearch), [studioSearch]);
 
-  const tabs: Array<{ id: SettingsTab; emoji: string; label: string; count?: number }> = [
-    { id: 'story', emoji: '📖', label: 'Story' },
-    { id: 'kinds', emoji: '🏷️', label: 'Kinds', count: kinds.length },
-    { id: 'relations', emoji: '🔗', label: 'Relations', count: activeRelations.length },
-    { id: 'presets', emoji: '⚡', label: 'Presets', count: presetsCount },
-    { id: 'templates', emoji: '📦', label: 'Templates' },
-    { id: 'appearance', emoji: '🎨', label: 'Appearance' },
-    { id: 'bin', emoji: '🗑️', label: 'Bin', count: deletedCount },
+  const tabs: Array<{ id: StudioHub; label: string; count?: number }> = [
+    { id: 'story', label: 'Story' },
+    { id: 'schema', label: 'Schema', count: kinds.length + activeRelations.length },
+    { id: 'capture', label: 'Capture', count: presetsCount > 0 ? presetsCount : undefined },
+    { id: 'interface', label: 'Interface' },
+    { id: 'data', label: 'Data', count: deletedCount > 0 ? deletedCount : undefined },
   ];
 
   const storySectionKeys = [
     'story:vocab',
+    'story-workspace-reading',
     'story:recap',
-    'story:atlas',
-    'story:organic',
-    'story:shortcuts',
-    'story:mobileNav',
     ...(story.features.arcs ? ['story:arcs'] : []),
-    'story:ai',
+    ...(story.features.atlas !== false ? ['story:atlas'] : []),
   ];
   const allStoryOpen = storySectionKeys.every((k) => isSectionOpen(k));
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-5">
       <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h1 className="font-display text-2xl font-semibold text-[var(--ink)]">
-            Story Studio
-          </h1>
-          <span className="text-xs text-[var(--muted)] truncate max-w-full">
-            {story.name}
-          </span>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="min-w-0">
+            <h1 className="font-display text-2xl font-semibold text-[var(--ink)]">
+              Story Studio
+            </h1>
+            <p className="text-xs text-[var(--muted)] truncate">
+              {story.name} · {STUDIO_HUB_META.find((m) => m.id === hub)?.description}
+            </p>
+          </div>
+          <div className="w-full sm:w-64 shrink-0">
+            <SearchInput
+              value={studioSearch}
+              onChange={setStudioSearch}
+              placeholder="Find a setting…"
+              ariaLabel="Find a setting across Story Studio"
+              size="sm"
+              surface="surface"
+            />
+          </div>
         </div>
 
-        {/* Clean Single-Row Editorial Underline Tab Bar */}
+        {/* Cross-hub Quick Search Jump Results */}
+        {studioSearch.trim().length > 0 && (
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 space-y-1">
+            {studioSearchResults.length === 0 ? (
+              <div className="px-2.5 py-2 text-xs text-[var(--muted)]">
+                No settings match “{studioSearch}”.
+              </div>
+            ) : (
+              studioSearchResults.map((hit) => (
+                <button
+                  key={hit.id}
+                  type="button"
+                  onClick={() => {
+                    setHub(hit.hub);
+                    if (hit.schemaSub) setSchemaSub(hit.schemaSub);
+                    if (hit.sectionKey) {
+                      setOpenSections((prev) => ({ ...prev, [hit.sectionKey!]: true }));
+                    }
+                    setStudioSearch('');
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--surface-2)] transition-colors cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--ink)] truncate">
+                      {hit.title}
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] truncate">
+                      {hit.description}
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-medium text-[var(--accent)] capitalize shrink-0">
+                    {hit.hub} →
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* Clean Single-Row 5-Hub Editorial Underline Tab Bar */}
         <nav
-          aria-label="Studio sections"
+          aria-label="Studio hubs"
           role="tablist"
           className="flex items-center gap-1 overflow-x-auto border-b border-[var(--border)] no-scrollbar"
         >
           {tabs.map((t) => {
-            const active = tab === t.id;
+            const active = hub === t.id;
             return (
               <button
                 key={t.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setTab(t.id)}
-                className={`relative inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 px-3 py-2.5 text-xs font-medium transition-colors cursor-pointer border-b-2 -mb-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-inset ${
+                onClick={() => setHub(t.id)}
+                className={`relative inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 px-3.5 py-2.5 text-xs font-medium transition-colors cursor-pointer border-b-2 -mb-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-inset ${
                   active
                     ? 'border-[var(--accent)] text-[var(--accent)] font-semibold'
                     : 'border-transparent text-[var(--muted)] hover:text-[var(--text)] hover:border-[var(--border)]'
                 }`}
               >
-                <span aria-hidden="true" className="text-[13px] leading-none">{t.emoji}</span>
                 <span>{t.label}</span>
                 {typeof t.count === 'number' && (
                   <span
-                    className={`text-[11px] tabular-nums ${
+                    className={`text-[11px] font-mono tabular-nums ${
                       active ? 'text-[var(--accent)]/80' : 'text-[var(--muted)]/80'
                     }`}
                   >
@@ -996,17 +1101,17 @@ export function SettingsDesignersView({
         </nav>
       </div>
 
-      {/* ==================== STORY TAB ==================== */}
-      {tab === 'story' && (
+      {/* ==================== 1. STORY HUB ==================== */}
+      {hub === 'story' && (
         <div className="flex flex-col gap-2.5">
           <div className="flex items-center justify-between px-1">
             <span className="text-xs text-[var(--muted)]">
-              Click any section title to expand its settings.
+              Story identity, reading safety, arcs, recap counters, and map behavior.
             </span>
             <button
               type="button"
               onClick={() => setGroupOpen(storySectionKeys, !allStoryOpen)}
-              className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+              className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer whitespace-nowrap"
             >
               {allStoryOpen ? 'Collapse all' : 'Expand all'}
             </button>
@@ -1371,31 +1476,6 @@ export function SettingsDesignersView({
             />
           )}
 
-          {/* Organic Suggestions & Smart Resolver Settings */}
-          {organicActions && (
-            <StudioOrganicSettingsSection
-              story={story}
-              activeRelations={activeRelations}
-              open={isSectionOpen('story:organic')}
-              onToggle={(next) => toggleSection('story:organic', next)}
-              organicActions={organicActions}
-            />
-          )}
-
-          {/* Role Assignments, Custom Shortcuts & Mobile Nav */}
-          <ShortcutRolesEditor
-            story={story}
-            kinds={kinds}
-            activeRelations={activeRelations}
-            onUpdateStory={onUpdateStory}
-            onOpenCaptureCreateKind={onOpenCaptureCreateKind}
-            onOpenCaptureWithRelation={onOpenCaptureWithRelation}
-            shortcutsOpen={isSectionOpen('story:shortcuts')}
-            onToggleShortcuts={(next) => toggleSection('story:shortcuts', next)}
-            mobileNavOpen={isSectionOpen('story:mobileNav')}
-            onToggleMobileNav={(next) => toggleSection('story:mobileNav', next)}
-          />
-
           {/* Arcs Manager */}
           {story.features.arcs && (
             <StudioAccordionSection
@@ -1504,93 +1584,7 @@ export function SettingsDesignersView({
             </StudioAccordionSection>
           )}
 
-          {/* Batch Extract & AI Preferences */}
-          <StudioAccordionSection
-            emoji="🤖"
-            title="Batch Extract & AI Settings"
-            subtitle="Configure optional chapter summary extraction and detail level"
-            meta={story.aiSettings.entryDetailLevel}
-            open={isSectionOpen('story:ai')}
-            onToggle={(next) => toggleSection('story:ai', next)}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--muted)]">
-                Configure context depth, extraction hints, and connection checks.
-              </span>
-              <button
-                type="button"
-                onClick={handleTestAi}
-                disabled={aiTesting}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
-              >
-                  {aiTesting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  )}
-                  Test Connection
-                </button>
-              </div>
-              {aiTestMsg && <div className="text-xs text-[var(--muted)]">{aiTestMsg}</div>}
-              <textarea
-                value={story.aiNotes}
-                onChange={(e) => onUpdateStory({ aiNotes: e.target.value })}
-                rows={2}
-                placeholder="Story-specific AI hints (e.g. magic system rules, naming conventions)..."
-                className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs text-[var(--text)] outline-none"
-              />
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="flex flex-col gap-1">
-                  <label className="text-[var(--muted)]">Entry Detail Level</label>
-                  <select
-                    value={story.aiSettings.entryDetailLevel}
-                    onChange={(e) =>
-                      onUpdateStory({
-                        aiSettings: {
-                          ...story.aiSettings,
-                          entryDetailLevel: e.target.value as EntryDetailLevel,
-                        },
-                      })
-                    }
-                    className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs text-[var(--text)]"
-                  >
-                    <option value="names">Names only</option>
-                    <option value="facts">Names + Key Facts</option>
-                    <option value="full">Full context</option>
-                  </select>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-[var(--muted)]">Context Token Budget</label>
-                  <input
-                    type="number"
-                    step="5000"
-                    value={story.aiSettings.tokenBudget}
-                    onChange={(e) =>
-                      onUpdateStory({
-                        aiSettings: {
-                          ...story.aiSettings,
-                          tokenBudget: Math.max(4000, Number(e.target.value) || 40000),
-                        },
-                      })
-                    }
-                    className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--text)]"
-                  />
-                </div>
-              </div>
-              <label className="inline-flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={story.aiSettings.evidenceRequired}
-                  onChange={(e) =>
-                    onUpdateStory({
-                      aiSettings: { ...story.aiSettings, evidenceRequired: e.target.checked },
-                    })
-                  }
-                  className="accent-[var(--accent)]"
-                />
-                Require verbatim evidence quotes verified against source text
-              </label>
-          </StudioAccordionSection>
+          {/* (Batch Extract & AI Settings moved cleanly to the Capture hub) */}
 
           {/* Workspace, Reading & Overview Preferences (Per-Story Customizable) */}
           {(() => {
@@ -1738,8 +1732,54 @@ export function SettingsDesignersView({
         </div>
       )}
 
-      {/* ==================== KINDS DESIGNER TAB ==================== */}
-      {tab === 'kinds' && (
+      {/* ==================== 2. SCHEMA HUB (KINDS · RELATIONS · SHORTCUTS) ==================== */}
+      {hub === 'schema' && (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="Schema sections"
+              className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5 text-xs"
+            >
+              {(
+                [
+                  { id: 'kinds', label: 'Kinds', count: kinds.length },
+                  { id: 'relations', label: 'Relations', count: activeRelations.length },
+                  { id: 'shortcuts', label: 'Shortcut Roles' },
+                ] as Array<{ id: SchemaSubTab; label: string; count?: number }>
+              ).map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={schemaSub === sub.id}
+                  onClick={() => setSchemaSub(sub.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    schemaSub === sub.id
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <span>{sub.label}</span>
+                  {typeof sub.count === 'number' && (
+                    <span className="font-mono tabular-nums text-[11px] opacity-80">
+                      {sub.count}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+            <span className="text-xs text-[var(--muted)]">
+              {schemaSub === 'kinds'
+                ? 'Entity types, fields, Group role ladders & sheet layouts'
+                : schemaSub === 'relations'
+                  ? 'Link verbs, direction, cardinality & visual styles'
+                  : 'Default membership/location/item roles & 1-tap shortcuts'}
+            </span>
+          </div>
+
+      {/* ==================== KINDS DESIGNER ==================== */}
+      {schemaSub === 'kinds' && (
         <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-5">
           {/* Left Kind List */}
           <div className="flex flex-col gap-2">
@@ -2447,6 +2487,29 @@ export function SettingsDesignersView({
                 </div>
               </div>
               </StudioAccordionSection>
+
+              {/* Group-Only Default Role Hierarchy Ladder */}
+              {kindDraft.isGroup && (
+                <StudioAccordionSection
+                  emoji="🏛️"
+                  title="Default Role Hierarchy Ladder"
+                  subtitle="Rank tiers inherited by all entries of this Group kind (overridable per group)"
+                  meta={`${(kindDraft.defaultRoleHierarchy ?? []).reduce((n, t) => n + t.roles.length, 0)} roles`}
+                  open={isSectionOpen('kind:hierarchy')}
+                  onToggle={(next) => toggleSection('kind:hierarchy', next)}
+                >
+                  <RoleLadderEditor
+                    tiers={kindDraft.defaultRoleHierarchy ?? []}
+                    onChange={(nextTiers) =>
+                      setKindDraft({
+                        ...kindDraft,
+                        defaultRoleHierarchy: nextTiers,
+                      })
+                    }
+                    compact
+                  />
+                </StudioAccordionSection>
+              )}
 
               {/* Fields & Cross-Kind References Editor */}
               <StudioAccordionSection
@@ -3294,8 +3357,8 @@ export function SettingsDesignersView({
         </div>
       )}
 
-      {/* ==================== RELATIONS DESIGNER TAB ==================== */}
-      {tab === 'relations' && (() => {
+      {/* ==================== RELATIONS DESIGNER ==================== */}
+      {schemaSub === 'relations' && (() => {
         const storyEntriesForPreview = db.entries.filter(
           (e) => e.storyId === story.id && e.deletedAt === null,
         );
@@ -4186,50 +4249,230 @@ export function SettingsDesignersView({
         );
       })()}
 
-      {/* ==================== TEMPLATES & BACKUP TAB ==================== */}
-      {/* ==================== CAPTURE PRESETS TAB ==================== */}
-      {tab === 'presets' && (
-        <StudioPresetsTab
-          story={story}
-          kinds={kinds}
-          relationTypes={relationTypes}
-          visibleSnapshots={visibleSnapshotsForPresets}
-          presets={story.capturePresets ?? []}
-          onSavePresets={(next) => {
-            if (onSaveCapturePresets) {
-              onSaveCapturePresets(next);
-            } else {
-              onUpdateStory({ capturePresets: next });
-            }
-          }}
-          onRunPresetInCapture={onRunPresetInCapture}
-          organicActions={organicActions}
-        />
+      {/* ==================== SHORTCUT ROLES SUB-TAB ==================== */}
+      {schemaSub === 'shortcuts' && (
+        <div className="flex flex-col gap-2.5">
+          <ShortcutRolesEditor
+            story={story}
+            kinds={kinds}
+            activeRelations={activeRelations}
+            onUpdateStory={onUpdateStory}
+            onOpenCaptureCreateKind={onOpenCaptureCreateKind}
+            onOpenCaptureWithRelation={onOpenCaptureWithRelation}
+            shortcutsOpen={true}
+            onToggleShortcuts={() => {}}
+            renderMode="shortcuts"
+          />
+        </div>
+      )}
+        </div>
       )}
 
-      {/* ==================== TEMPLATES & BACKUP TAB ==================== */}
-      {tab === 'templates' && (() => {
-        const tplKeys = ['tpl:templates', 'tpl:backup'];
-        const allTplOpen = tplKeys.every((k) => isSectionOpen(k));
+      {/* ==================== 3. CAPTURE HUB ==================== */}
+      {hub === 'capture' && (() => {
+        const capKeys = ['capture:presets', 'capture:organic', 'capture:ai'];
+        const allCapOpen = capKeys.every((k) => isSectionOpen(k));
+        return (
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-xs text-[var(--muted)]">
+                Reusable capture presets, smart schema prompts, and chapter extraction defaults.
+              </span>
+              <button
+                type="button"
+                onClick={() => setGroupOpen(capKeys, !allCapOpen)}
+                className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer whitespace-nowrap"
+              >
+                {allCapOpen ? 'Collapse all' : 'Expand all'}
+              </button>
+            </div>
+
+            <StudioAccordionSection
+              emoji="⚡"
+              title="Capture Presets"
+              subtitle="One-tap templates for new entries, multi-pick actions, and formula macros"
+              meta={`${presetsCount} saved`}
+              open={isSectionOpen('capture:presets')}
+              onToggle={(next) => toggleSection('capture:presets', next)}
+            >
+              <StudioPresetsTab
+                story={story}
+                kinds={kinds}
+                relationTypes={relationTypes}
+                visibleSnapshots={visibleSnapshotsForPresets}
+                presets={story.capturePresets ?? []}
+                onSavePresets={(next) => {
+                  if (onSaveCapturePresets) {
+                    onSaveCapturePresets(next);
+                  } else {
+                    onUpdateStory({ capturePresets: next });
+                  }
+                }}
+                onRunPresetInCapture={onRunPresetInCapture}
+                organicActions={organicActions}
+              />
+            </StudioAccordionSection>
+
+            {organicActions && (
+              <StudioOrganicSettingsSection
+                story={story}
+                activeRelations={activeRelations}
+                open={isSectionOpen('capture:organic')}
+                onToggle={(next) => toggleSection('capture:organic', next)}
+                organicActions={organicActions}
+              />
+            )}
+
+            <StudioAccordionSection
+              emoji="🤖"
+              title="Batch Extract & AI Settings"
+              subtitle="Configure optional chapter summary extraction and detail level"
+              meta={story.aiSettings.entryDetailLevel}
+              open={isSectionOpen('capture:ai')}
+              onToggle={(next) => toggleSection('capture:ai', next)}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-[var(--muted)]">
+                  Configure context depth, extraction hints, and connection checks.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestAi}
+                  disabled={aiTesting}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
+                >
+                  {aiTesting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  )}
+                  Test Connection
+                </button>
+              </div>
+              {aiTestMsg && <div className="text-xs text-[var(--muted)]">{aiTestMsg}</div>}
+              <textarea
+                value={story.aiNotes}
+                onChange={(e) => onUpdateStory({ aiNotes: e.target.value })}
+                rows={2}
+                placeholder="Story-specific AI hints (e.g. magic system rules, naming conventions)..."
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-2.5 text-xs text-[var(--text)] outline-none"
+              />
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="flex flex-col gap-1">
+                  <label className="text-[var(--muted)]">Entry Detail Level</label>
+                  <select
+                    value={story.aiSettings.entryDetailLevel}
+                    onChange={(e) =>
+                      onUpdateStory({
+                        aiSettings: {
+                          ...story.aiSettings,
+                          entryDetailLevel: e.target.value as EntryDetailLevel,
+                        },
+                      })
+                    }
+                    className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs text-[var(--text)]"
+                  >
+                    <option value="names">Names only</option>
+                    <option value="facts">Names + Key Facts</option>
+                    <option value="full">Full context</option>
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="text-[var(--muted)]">Context Token Budget</label>
+                  <input
+                    type="number"
+                    step="5000"
+                    value={story.aiSettings.tokenBudget}
+                    onChange={(e) =>
+                      onUpdateStory({
+                        aiSettings: {
+                          ...story.aiSettings,
+                          tokenBudget: Math.max(4000, Number(e.target.value) || 40000),
+                        },
+                      })
+                    }
+                    className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--text)]"
+                  />
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={story.aiSettings.evidenceRequired}
+                  onChange={(e) =>
+                    onUpdateStory({
+                      aiSettings: { ...story.aiSettings, evidenceRequired: e.target.checked },
+                    })
+                  }
+                  className="accent-[var(--accent)]"
+                />
+                Require verbatim evidence quotes verified against source text
+              </label>
+            </StudioAccordionSection>
+          </div>
+        );
+      })()}
+
+      {/* ==================== 5. DATA HUB (SYNC · TEMPLATES · MEDIA · BACKUP · BIN) ==================== */}
+      {hub === 'data' && (() => {
+        const dataKeys = ['tpl:templates', 'data:media', 'tpl:backup', 'data:bin'];
+        const allDataOpen = dataKeys.every((k) => isSectionOpen(k));
         const savedTplCount = db.userTemplates.filter((t) => t.deletedAt === null).length;
         return (
         <div className="flex flex-col gap-2.5">
           <div className="flex items-center justify-between px-1">
             <span className="text-xs text-[var(--muted)]">
-              Save reusable story blueprints or export/restore full backups.
+              Cloud sync, story blueprints, image storage, exports, and recycle bin.
             </span>
             <button
               type="button"
-              onClick={() => setGroupOpen(tplKeys, !allTplOpen)}
-              className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+              onClick={() => setGroupOpen(dataKeys, !allDataOpen)}
+              className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer whitespace-nowrap"
             >
-              {allTplOpen ? 'Collapse all' : 'Expand all'}
+              {allDataOpen ? 'Collapse all' : 'Expand all'}
             </button>
           </div>
 
+          {onOpenCloudSync && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
+                  <Cloud className="h-4 w-4 text-[var(--accent)] shrink-0" />
+                  <span>Cloud Sync</span>
+                  <span className="text-[11px] font-normal text-[var(--muted)]">
+                    · {cloudSyncStatusLabel || 'Not connected'}
+                    {cloudUserEmail ? ` · ${cloudUserEmail}` : ''}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--muted)] mt-0.5">
+                  Stories &amp; 30-day Story Bin sync via GitHub Vault; full-quality portraits &amp; maps sync via Google Drive.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <PWAInstallButton />
+                <button
+                  type="button"
+                  onClick={onOpenCloudSync}
+                  className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer hover:opacity-95"
+                >
+                  Open Sync Hub
+                </button>
+              </div>
+            </div>
+          )}
+
+          {onCreateSafetySnapshot && onRestoreSafetySnapshot && onDeleteSafetySnapshot && (
+            <SafetySnapshotsPanel
+              snapshots={safetySnapshots}
+              onCreateManual={onCreateSafetySnapshot}
+              onRestore={onRestoreSafetySnapshot}
+              onDelete={onDeleteSafetySnapshot}
+            />
+          )}
+
           <StudioAccordionSection
             emoji="📦"
-            title="Save, Export & Import Templates"
+            title="Story Blueprints & Templates"
             subtitle="Save this story's structure as a reusable blueprint for future stories"
             meta={`${savedTplCount} saved`}
             open={isSectionOpen('tpl:templates')}
@@ -4237,7 +4480,7 @@ export function SettingsDesignersView({
           >
             <p className="text-xs text-[var(--muted)] -mt-1">
               Saves all kinds, fields, ladders, cross-kind rules, relations, vocabulary, and feature switches from “
-              {story.name}” without copying story entries.
+              {story.name}” without copying story entries. (Saved Kind Presets live in Schema → Kinds.)
             </p>
             <input
               type="text"
@@ -4491,77 +4734,24 @@ export function SettingsDesignersView({
               );
             })()}
 
-            {(db.userKindPresets?.length ?? 0) > 0 && (
-              <div className="mt-2 border-t border-[var(--border)] pt-3 flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-[var(--text)]">
-                    Your Saved Kind Presets ({db.userKindPresets!.length})
-                  </span>
-                  <span className="text-[11px] text-[var(--muted)]">
-                    Also available in Kinds → Presets &amp; Library +Kind
-                  </span>
-                </div>
-                {db.userKindPresets!.map((kp) => (
-                  <div
-                    key={kp.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-white"
-                        style={{ backgroundColor: kp.kind.color }}
-                      >
-                        <KindIcon name={kp.kind.icon} className="h-3.5 w-3.5" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="font-medium text-[var(--text)] truncate">
-                          {kp.label}{' '}
-                          <span className="font-mono text-[11px] text-[var(--muted)]">
-                            ({kp.kind.sigil})
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-[var(--muted)] truncate">
-                          {kp.kind.fields.length} {kp.kind.fields.length === 1 ? 'field' : 'fields'} · {kp.kind.shape}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTab('kinds');
-                          startNewKind(kp);
-                        }}
-                        className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
-                      >
-                        Use in Story
-                      </button>
-                      {onDeleteUserKindPreset && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteUserKindPreset(kp.id)}
-                          title="Delete saved kind preset"
-                          className="p-1 text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
           </StudioAccordionSection>
+
+          <StudioMediaStorageSection
+            db={db}
+            open={isSectionOpen('data:media')}
+            onToggle={(next) => toggleSection('data:media', next)}
+            onUpdateSettings={onUpdateSettings}
+          />
 
           <StudioAccordionSection
             emoji="💾"
-            title="Backup, Export & Scale Benchmark"
-            subtitle="Download full JSON backups, export Obsidian Markdown, or test performance"
-            meta="JSON · Obsidian"
+            title="Backup, Export & Database Health"
+            subtitle="Complete .zip archives with images, single-story export/import, Obsidian Vaults & integrity checks"
+            meta="ZIP · JSON · Obsidian"
             open={isSectionOpen('tpl:backup')}
             onToggle={(next) => toggleSection('tpl:backup', next)}
           >
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-2.5">
               {onOpenCloudSync && (
                 <button
                   type="button"
@@ -4580,59 +4770,83 @@ export function SettingsDesignersView({
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={onExportFullJson}
-                className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)]"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Download className="h-4 w-4 text-[var(--accent)]" />
-                  Export Full Database (JSON)
-                </span>
-                <span className="text-[var(--muted)]">Lossless</span>
-              </button>
+              {onExportFullZip &&
+                onExportSingleStoryZip &&
+                onExportSingleStoryJson &&
+                onExportObsidianVaultZip &&
+                onRepairDatabase && (
+                  <DatabaseHealthAndBackupPanel
+                    db={db}
+                    activeStory={story}
+                    onRepairDatabase={onRepairDatabase}
+                    onExportFullZip={onExportFullZip}
+                    onExportSingleStoryZip={onExportSingleStoryZip}
+                    onExportSingleStoryJson={onExportSingleStoryJson}
+                    onExportObsidianVaultZip={onExportObsidianVaultZip}
+                  />
+                )}
 
               <button
                 type="button"
                 onClick={() => importInputRef.current?.click()}
-                className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)]"
+                className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
               >
                 <span className="inline-flex items-center gap-2">
                   <Upload className="h-4 w-4 text-[var(--accent)]" />
-                  Import Backup (JSON)
+                  Import Backup or Story (.zip / .json)
                 </span>
-                <span className="text-[var(--muted)]">Restore</span>
+                <span className="text-[var(--muted)]">Full restore or merge story</span>
               </button>
               <input
                 ref={importInputRef}
                 type="file"
-                accept="application/json"
+                accept=".zip,.json,application/zip,application/x-zip-compressed,application/json"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (!file) return;
-                  file.text().then((txt) => onImportFullJson(txt));
+                  if (onImportBackupFile) {
+                    onImportBackupFile(file);
+                  } else {
+                    file.text().then((txt) => onImportFullJson(txt));
+                  }
                   e.target.value = '';
                 }}
               />
 
-              <button
-                type="button"
-                onClick={onExportObsidianMarkdown}
-                className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)]"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <FileCode2 className="h-4 w-4 text-[var(--accent)]" />
-                  Export Story as Obsidian Markdown
-                </span>
-                <span className="text-[var(--muted)]">[[wikilinks]]</span>
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={onExportFullJson}
+                  className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <Download className="h-4 w-4 text-[var(--accent)] shrink-0" />
+                    <span className="truncate">Export Full Database (.json)</span>
+                  </span>
+                  <span className="text-[var(--muted)] shrink-0 ml-1.5">
+                    {db.settings.mediaIncludeInExport ? 'With images' : 'Text only'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onExportObsidianMarkdown}
+                  className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <FileCode2 className="h-4 w-4 text-[var(--accent)] shrink-0" />
+                    <span className="truncate">Export Single-File Markdown</span>
+                  </span>
+                  <span className="text-[var(--muted)] shrink-0 ml-1.5">.md</span>
+                </button>
+              </div>
 
               <div className="mt-2 border-t border-[var(--border)] pt-3">
                 <button
                   type="button"
                   onClick={onLoadScaleFixture}
-                  className="flex w-full items-center justify-between rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)]"
+                  className="flex w-full items-center justify-between rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Database className="h-4 w-4 text-[var(--accent)]" />
@@ -4643,145 +4857,283 @@ export function SettingsDesignersView({
               </div>
             </div>
           </StudioAccordionSection>
+
+          {/* Recycle Bin & 30-Day Story Bin inside Data Hub */}
+          <StudioAccordionSection
+            emoji="🗑️"
+            title="Recycle Bin & 30-Day Story Bin"
+            subtitle="Restore or permanently purge deleted entries, logs, notes, and stories"
+            meta={`${deletedCount} item${deletedCount === 1 ? '' : 's'}`}
+            open={isSectionOpen('data:bin')}
+            onToggle={(next) => toggleSection('data:bin', next)}
+          >
+        <div className="flex flex-col gap-5">
+          {/* Synced 30-day Deleted Stories Bin */}
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[var(--text)]">
+                  Deleted Stories ({db.settings.binRetentionDays || 30}-Day Synced Bin)
+                </h2>
+                <p className="text-xs text-[var(--muted)]">
+                  Deleted stories stay here across devices for {db.settings.binRetentionDays || 30}{' '}
+                  days, then delete permanently from GitHub Vault and Cloud Sync.
+                </p>
+              </div>
+              {deletedStories.length > 0 && onPurgeAllDeletedStories && (
+                <button
+                  type="button"
+                  onClick={onPurgeAllDeletedStories}
+                  className="shrink-0 rounded-lg border border-[var(--danger)]/40 px-3 py-1.5 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)]/10 cursor-pointer"
+                >
+                  Empty Story Bin
+                </button>
+              )}
+            </div>
+
+            {deletedStories.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--border)] py-5 text-center text-xs text-[var(--muted)]">
+                No deleted stories in the bin.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {deletedStories.map((st) => {
+                  const daysLeft = getRemainingBinDays(
+                    st.deletedAt ?? Date.now(),
+                    db.settings.binRetentionDays || 30,
+                  );
+                  return (
+                    <div
+                      key={st.id}
+                      className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 flex flex-col gap-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-sm"
+                            style={{ backgroundColor: `${st.color}20` }}
+                          >
+                            {st.emoji}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold text-[var(--text)]">
+                              {st.name}
+                            </div>
+                            <div className="text-[11px] text-[var(--muted)] tabular-nums">
+                              {daysLeft === 0
+                                ? 'Expires today'
+                                : `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left before permanent cloud/GitHub removal`}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {onRestoreStory && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmPurgeStoryId(null);
+                                onRestoreStory(st.id);
+                              }}
+                              className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Restore
+                            </button>
+                          )}
+                          {onPurgeStory && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmPurgeStoryId(confirmPurgeStoryId === st.id ? null : st.id)
+                              }
+                              className="inline-flex items-center gap-1 font-semibold text-[var(--danger)] hover:underline cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete Forever
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {confirmPurgeStoryId === st.id && onPurgeStory && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-2 text-[11px]">
+                          <span className="text-[var(--text)]">
+                            Permanently delete “{st.name}” locally, from GitHub Vault, and Cloud
+                            Sync?
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmPurgeStoryId(null)}
+                              className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-medium text-[var(--text)] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmPurgeStoryId(null);
+                                onPurgeStory(st.id);
+                              }}
+                              className="rounded-md bg-[var(--danger)] px-2.5 py-1 font-semibold text-white cursor-pointer"
+                            >
+                              Delete Forever
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-[var(--border)] pt-4 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[var(--text)]">
+                  Recently Deleted in “{story.name}”
+                </h2>
+                <p className="text-xs text-[var(--muted)]">
+                  Deleted entries, logs, and notes can be restored intact at any time.
+                </p>
+              </div>
+              {deletedEntries.length + deletedStatements.length + deletedNotes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onPurgeBin}
+                  className="rounded-lg border border-[var(--danger)]/40 px-3 py-1.5 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)]/10 cursor-pointer"
+                >
+                  Empty Story Items
+                </button>
+              )}
+            </div>
+
+            {deletedEntries.length + deletedStatements.length + deletedNotes.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[var(--muted)]">
+                Nothing in the bin for “{story.name}”.
+              </div>
+            ) : (() => {
+              const bq = binSearchQuery.trim().toLowerCase();
+              const fEntries = bq
+                ? deletedEntries.filter((e) => e.name.toLowerCase().includes(bq))
+                : deletedEntries;
+              const fStmts = bq
+                ? deletedStatements.filter((s) => s.formulaText.toLowerCase().includes(bq))
+                : deletedStatements;
+              const fNotes = bq
+                ? deletedNotes.filter((n) => n.text.toLowerCase().includes(bq))
+                : deletedNotes;
+              return (
+              <div className="flex flex-col gap-3">
+                <SearchInput
+                  value={binSearchQuery}
+                  onChange={setBinSearchQuery}
+                  placeholder="Search deleted entries, logs, and notes…"
+                  ariaLabel="Search deleted bin"
+                  size="sm"
+                  surface="surface-2"
+                  count={
+                    bq
+                      ? {
+                          shown: fEntries.length + fStmts.length + fNotes.length,
+                          total:
+                            deletedEntries.length + deletedStatements.length + deletedNotes.length,
+                        }
+                      : undefined
+                  }
+                />
+                <div className="flex flex-col gap-2">
+                  {fEntries.map((e) => {
+                    const entryKind = db.kinds.find((k) => k.id === e.kindId);
+                    return (
+                      <div
+                        key={e.id}
+                        className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs"
+                      >
+                        <div className="min-w-0 pr-3">
+                          <span className="font-semibold text-[var(--text)]">Entry: {e.name}</span>
+                          {entryKind && (
+                            <span className="ml-2 text-[11px] text-[var(--muted)]">
+                              ({entryKind.name}
+                              {entryKind.deletedAt ? ' — Kind will also be restored' : ''})
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onRestoreEntry(e.id)}
+                          className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Restore
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {fStmts.map((s) => (
+                    <div
+                      key={s.statementId}
+                      className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs"
+                    >
+                      <div className="min-w-0 pr-3">
+                        <span className="font-semibold tabular-nums text-[var(--muted)] mr-2">
+                          {formatUnitLabel(story.vocabulary.unitShort, s.chapter)}
+                        </span>
+                        <span className="font-mono text-[var(--text)]">{s.formulaText}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onRestoreStatement(s.statementId)}
+                        className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Restore
+                      </button>
+                    </div>
+                  ))}
+                  {fNotes.map((n) => (
+                    <div
+                      key={n.id}
+                      className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs"
+                    >
+                      <span className="truncate text-[var(--text)] pr-3">Note: {n.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => onRestoreNote(n.id)}
+                        className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Restore
+                      </button>
+                    </div>
+                  ))}
+                  {fEntries.length + fStmts.length + fNotes.length === 0 && (
+                    <div className="py-6 text-center text-xs text-[var(--muted)]">
+                      No deleted items match “{binSearchQuery}”.
+                    </div>
+                  )}
+                </div>
+              </div>
+              );
+            })()}
+          </div>
+        </div>
+          </StudioAccordionSection>
         </div>
         );
       })()}
 
-      {/* ==================== RECENTLY DELETED BIN TAB ==================== */}
-      {tab === 'bin' && (
-        <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 flex flex-col gap-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="font-display text-base font-semibold text-[var(--text)]">
-                Recently Deleted
-              </h2>
-              <p className="text-xs text-[var(--muted)]">
-                Deleted items can be restored intact at any time.
-              </p>
-            </div>
-            {deletedEntries.length + deletedStatements.length + deletedNotes.length > 0 && (
-              <button
-                type="button"
-                onClick={onPurgeBin}
-                className="rounded-lg border border-[var(--danger)]/40 px-3 py-1.5 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)]/10"
-              >
-                Empty Bin
-              </button>
-            )}
-          </div>
-
-          {deletedEntries.length + deletedStatements.length + deletedNotes.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[var(--muted)]">
-              Nothing in the bin for “{story.name}”.
-            </div>
-          ) : (() => {
-            const bq = binSearchQuery.trim().toLowerCase();
-            const fEntries = bq
-              ? deletedEntries.filter((e) => e.name.toLowerCase().includes(bq))
-              : deletedEntries;
-            const fStmts = bq
-              ? deletedStatements.filter((s) => s.formulaText.toLowerCase().includes(bq))
-              : deletedStatements;
-            const fNotes = bq
-              ? deletedNotes.filter((n) => n.text.toLowerCase().includes(bq))
-              : deletedNotes;
-            return (
-            <div className="flex flex-col gap-3">
-              <SearchInput
-                value={binSearchQuery}
-                onChange={setBinSearchQuery}
-                placeholder="Search deleted entries, logs, and notes…"
-                ariaLabel="Search deleted bin"
-                size="sm"
-                surface="surface-2"
-                count={
-                  bq
-                    ? {
-                        shown: fEntries.length + fStmts.length + fNotes.length,
-                        total:
-                          deletedEntries.length + deletedStatements.length + deletedNotes.length,
-                      }
-                    : undefined
-                }
-              />
-              <div className="flex flex-col gap-2">
-                {fEntries.map((e) => (
-                  <div
-                    key={e.id}
-                    className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs"
-                  >
-                    <div>
-                      <span className="font-semibold text-[var(--text)]">Entry: {e.name}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onRestoreEntry(e.id)}
-                      className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      Restore
-                    </button>
-                  </div>
-                ))}
-                {fStmts.map((s) => (
-                  <div
-                    key={s.statementId}
-                    className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs"
-                  >
-                    <div className="min-w-0 pr-3">
-                      <span className="font-semibold tabular-nums text-[var(--muted)] mr-2">
-                        {formatUnitLabel(story.vocabulary.unitShort, s.chapter)}
-                      </span>
-                      <span className="font-mono text-[var(--text)]">{s.formulaText}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onRestoreStatement(s.statementId)}
-                      className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      Restore
-                    </button>
-                  </div>
-                ))}
-                {fNotes.map((n) => (
-                  <div
-                    key={n.id}
-                    className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2 text-xs"
-                  >
-                    <span className="truncate text-[var(--text)] pr-3">Note: {n.text}</span>
-                    <button
-                      type="button"
-                      onClick={() => onRestoreNote(n.id)}
-                      className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      Restore
-                    </button>
-                  </div>
-                ))}
-                {fEntries.length + fStmts.length + fNotes.length === 0 && (
-                  <div className="py-6 text-center text-xs text-[var(--muted)]">
-                    No deleted items match “{binSearchQuery}”.
-                  </div>
-                )}
-              </div>
-            </div>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* ==================== APPEARANCE & OVERLAY TAB ==================== */}
-      {tab === 'appearance' && (() => {
-        const appKeys = ['app:theme', 'app:motion', 'app:arrow', 'app:media', 'app:android'];
+      {/* ==================== 4. INTERFACE HUB ==================== */}
+      {hub === 'interface' && (() => {
+        const appKeys = ['app:theme', 'app:motion', 'interface:nav', 'app:arrow', 'app:android'];
         const allAppOpen = appKeys.every((k) => isSectionOpen(k));
         const normalizedMotion = normalizeMotionSettings(db.settings.motion);
         return (
         <div className="flex flex-col gap-2.5">
           <div className="flex items-center justify-between px-1">
             <span className="text-xs text-[var(--muted)]">
-              Customize theme, motion feel, typography, image storage, and quick-capture overlay.
+              Theme, palettes, typography, motion feel, navigation tabs, and quick overlays.
             </span>
             <button
               type="button"
@@ -5195,11 +5547,16 @@ export function SettingsDesignersView({
 
           </StudioAccordionSection>
 
-          <StudioMediaStorageSection
-            db={db}
-            open={isSectionOpen('app:media')}
-            onToggle={(next) => toggleSection('app:media', next)}
-            onUpdateSettings={onUpdateSettings}
+          <ShortcutRolesEditor
+            story={story}
+            kinds={kinds}
+            activeRelations={activeRelations}
+            onUpdateStory={onUpdateStory}
+            onOpenCaptureCreateKind={onOpenCaptureCreateKind}
+            onOpenCaptureWithRelation={onOpenCaptureWithRelation}
+            mobileNavOpen={isSectionOpen('interface:nav')}
+            onToggleMobileNav={(next) => toggleSection('interface:nav', next)}
+            renderMode="nav"
           />
 
           <StudioAccordionSection

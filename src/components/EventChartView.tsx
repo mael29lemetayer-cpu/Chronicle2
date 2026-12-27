@@ -1,8 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   Calendar,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   ExternalLink,
   Filter,
@@ -12,9 +16,11 @@ import {
   Layers,
   LayoutList,
   List,
+  LocateFixed,
   MapPin,
   Pin,
   Plus,
+  RotateCcw,
   SlidersHorizontal,
   X,
   ZoomIn,
@@ -55,6 +61,15 @@ import {
 } from '../utils/organicResolver';
 import { ChapterDiffPanel, SwimlaneMatrixPanel } from './TimelineInsightsPanels';
 import { loadStoryPageMemory, saveStoryPageMemoryPatch } from '../utils/pageMemory';
+import {
+  computeTimelineTicks,
+  resolveTimelineChapterWindow,
+  sortTimelineNumbers,
+  toAxisPercent,
+  type TimelineMatrixSort,
+  type TimelineRangePreset,
+  type TimelineSortDirection,
+} from '../utils/timelineEngine';
 
 export type TimelineViewMode = 'swimlanes' | 'feed' | 'matrix' | 'diff';
 
@@ -182,6 +197,18 @@ export function EventChartView({
   const [orderMode, setOrderMode] = useState<'reading' | 'chronological'>(
     () => savedTimeline.orderMode ?? 'reading',
   );
+  const [sortDirection, setSortDirection] = useState<TimelineSortDirection>(
+    () => savedTimeline.sortDirection ?? 'asc',
+  );
+  const [rangePreset, setRangePreset] = useState<TimelineRangePreset>(
+    () => savedTimeline.rangePreset ?? 'all',
+  );
+  const [pinnedOnly, setPinnedOnly] = useState<boolean>(
+    () => Boolean(savedTimeline.pinnedOnly),
+  );
+  const [matrixSort, setMatrixSort] = useState<TimelineMatrixSort>(
+    () => savedTimeline.matrixSort ?? 'active',
+  );
   const [showChanges, setShowChanges] = useState<boolean>(() =>
     savedTimeline.showChanges !== undefined
       ? savedTimeline.showChanges
@@ -193,6 +220,15 @@ export function EventChartView({
   );
   const [expandedCardLanes, setExpandedCardLanes] = useState<Set<string>>(new Set());
   const [expandedFeedArcs, setExpandedFeedArcs] = useState<Set<string>>(new Set());
+  const [expandedChangeChapters, setExpandedChangeChapters] = useState<Set<number>>(new Set());
+  const [jumpInput, setJumpInput] = useState('');
+  const [highlightedChapter, setHighlightedChapter] = useState<number | null>(null);
+  const chartScrollRef = useRef<HTMLDivElement | null>(null);
+  const chartDragRef = useRef<{ active: boolean; startX: number; scrollLeft: number }>({
+    active: false,
+    startX: 0,
+    scrollLeft: 0,
+  });
   const [zoom, setZoom] = useState(() =>
     typeof savedTimeline.zoom === 'number' && savedTimeline.zoom >= 0.5 && savedTimeline.zoom <= 6
       ? savedTimeline.zoom
@@ -234,12 +270,22 @@ export function EventChartView({
     () => new Set(savedTimeline.collapsedArcIds ?? []),
   );
 
-  // Persist Timeline state per story whenever the user changes view/filters/arc/zoom
+  useEffect(() => {
+    if (pinnedEntryIds.length === 0 && pinnedOnly) {
+      setPinnedOnly(false);
+    }
+  }, [pinnedEntryIds.length, pinnedOnly]);
+
+  // Persist Timeline state per story whenever the user changes view/filters/arc/zoom/direction
   useEffect(() => {
     saveStoryPageMemoryPatch(story.id, {
       timeline: {
         viewMode,
         orderMode,
+        sortDirection,
+        rangePreset,
+        pinnedOnly,
+        matrixSort,
         showChanges,
         mobileSwimlaneLayout,
         zoom,
@@ -255,6 +301,10 @@ export function EventChartView({
     story.id,
     viewMode,
     orderMode,
+    sortDirection,
+    rangePreset,
+    pinnedOnly,
+    matrixSort,
     showChanges,
     mobileSwimlaneLayout,
     zoom,
@@ -330,12 +380,36 @@ export function EventChartView({
   );
 
   const normQuery = useMemo(() => normalizeName(searchQuery), [searchQuery]);
+  const pinnedSet = useMemo(() => new Set(pinnedEntryIds), [pinnedEntryIds]);
 
-  // Events visible up to viewChapter, optionally scoped to activeArc & searchQuery
+  const chapterWindow = useMemo(
+    () =>
+      resolveTimelineChapterWindow(
+        story.viewChapter,
+        orderMode === 'reading' ? activeArc : null,
+        orderMode === 'reading' ? rangePreset : 'all',
+        story.vocabulary.unitShort,
+      ),
+    [story.viewChapter, orderMode, activeArc, rangePreset, story.vocabulary.unitShort],
+  );
+
+  // Events visible up to viewChapter, optionally scoped to chapterWindow, pinnedOnly & searchQuery
   const visibleEvents = useMemo(() => {
     return index.events.filter((ev) => {
       if (ev.chapter > story.viewChapter) return false;
-      if (activeArc && (ev.chapter < activeArc.from || ev.chapter > activeArc.to)) return false;
+      if (
+        orderMode === 'reading' &&
+        chapterWindow.isScoped &&
+        (ev.chapter < chapterWindow.min || ev.chapter > chapterWindow.max)
+      ) {
+        return false;
+      }
+      if (pinnedOnly && pinnedSet.size > 0) {
+        const parts = eventParticipants.get(ev.entryId) ?? [];
+        const touchesPinned =
+          (ev.atId ? pinnedSet.has(ev.atId) : false) || parts.some((pid) => pinnedSet.has(pid));
+        if (!touchesPinned) return false;
+      }
       if (normQuery) {
         const inTitle = normalizeName(ev.title).includes(normQuery);
         const inNote = ev.note ? normalizeName(ev.note).includes(normQuery) : false;
@@ -350,9 +424,19 @@ export function EventChartView({
       }
       return true;
     });
-  }, [index.events, story.viewChapter, activeArc, normQuery, entriesById, eventParticipants]);
+  }, [
+    index.events,
+    story.viewChapter,
+    orderMode,
+    chapterWindow,
+    pinnedOnly,
+    pinnedSet,
+    normQuery,
+    entriesById,
+    eventParticipants,
+  ]);
 
-  // Pre-group change ops by entryId -> chapter (respecting viewChapter & activeArc)
+  // Pre-group change ops by entryId -> chapter (respecting viewChapter, chapterWindow & pinnedOnly)
   const changeClustersByEntry = useMemo(() => {
     const byEntry = new Map<string, ChangeCluster[]>();
     if (!showChanges) return byEntry;
@@ -360,8 +444,15 @@ export function EventChartView({
     const temp = new Map<string, Map<number, LogOp[]>>();
     for (const op of index.opsByChapter) {
       if (op.chapter > story.viewChapter) continue;
-      if (activeArc && (op.chapter < activeArc.from || op.chapter > activeArc.to)) continue;
+      if (
+        orderMode === 'reading' &&
+        chapterWindow.isScoped &&
+        (op.chapter < chapterWindow.min || op.chapter > chapterWindow.max)
+      ) {
+        continue;
+      }
       if (!op.entryId || !TRACKED_CHANGE_OPS.has(op.op)) continue;
+      if (pinnedOnly && pinnedSet.size > 0 && !pinnedSet.has(op.entryId)) continue;
 
       let chMap = temp.get(op.entryId);
       if (!chMap) {
@@ -375,7 +466,7 @@ export function EventChartView({
 
     for (const [entryId, chMap] of temp.entries()) {
       const clusters: ChangeCluster[] = [];
-      const sortedChapters = Array.from(chMap.keys()).sort((a, b) => a - b);
+      const sortedChapters = sortTimelineNumbers(Array.from(chMap.keys()), sortDirection);
       for (const ch of sortedChapters) {
         clusters.push({
           key: `${entryId}_${ch}`,
@@ -387,12 +478,19 @@ export function EventChartView({
       byEntry.set(entryId, clusters);
     }
     return byEntry;
-  }, [showChanges, index.opsByChapter, story.viewChapter, activeArc]);
+  }, [
+    showChanges,
+    index.opsByChapter,
+    story.viewChapter,
+    orderMode,
+    chapterWindow,
+    pinnedOnly,
+    pinnedSet,
+    sortDirection,
+  ]);
 
   // Build horizontal swimlanes (All Events + Pinned custom lanes + Filtered kind lanes)
   const { lanes, totalMatchingLanes } = useMemo(() => {
-    const pinnedSet = new Set(pinnedEntryIds);
-
     const buildLaneForSnap = (
       snap: (typeof visibleEntries)[number],
       isPinned: boolean,
@@ -443,26 +541,28 @@ export function EventChartView({
     }
 
     const regularCandidates: SwimLane[] = [];
-    for (const snap of visibleEntries) {
-      if (pinnedSet.has(snap.entry.id)) continue;
-      if (laneKindId && snap.entry.kindId !== laneKindId) continue;
-      if (!laneKindId && snap.kind.isTimeline) continue;
-      const lane = buildLaneForSnap(snap, false);
-      if (lane) regularCandidates.push(lane);
-    }
-
-    // Sort regular lanes by event count desc, then change count desc, then name
-    regularCandidates.sort((a, b) => {
-      if (b.events.length !== a.events.length) return b.events.length - a.events.length;
-      if (b.changeClusters.length !== a.changeClusters.length) {
-        return b.changeClusters.length - a.changeClusters.length;
+    if (!(pinnedOnly && pinnedSet.size > 0)) {
+      for (const snap of visibleEntries) {
+        if (pinnedSet.has(snap.entry.id)) continue;
+        if (laneKindId && snap.entry.kindId !== laneKindId) continue;
+        if (!laneKindId && snap.kind.isTimeline) continue;
+        const lane = buildLaneForSnap(snap, false);
+        if (lane) regularCandidates.push(lane);
       }
-      return a.label.localeCompare(b.label);
-    });
+
+      // Sort regular lanes by event count desc, then change count desc, then name
+      regularCandidates.sort((a, b) => {
+        if (b.events.length !== a.events.length) return b.events.length - a.events.length;
+        if (b.changeClusters.length !== a.changeClusters.length) {
+          return b.changeClusters.length - a.changeClusters.length;
+        }
+        return a.label.localeCompare(b.label);
+      });
+    }
 
     const allEventsLane: SwimLane = {
       id: '__all_events__',
-      label: 'All Events',
+      label: pinnedOnly && pinnedSet.size > 0 ? 'Pinned Events' : 'All Events',
       sublabel: `${visibleEvents.length} logged`,
       color: 'var(--accent)',
       events: visibleEvents,
@@ -475,6 +575,8 @@ export function EventChartView({
     };
   }, [
     pinnedEntryIds,
+    pinnedOnly,
+    pinnedSet,
     visibleEntries,
     visibleEvents,
     eventParticipants,
@@ -487,12 +589,15 @@ export function EventChartView({
     relsById,
   ]);
 
-  // Axis bounds respecting activeArc and orderMode
+  // Axis bounds respecting chapterWindow and orderMode
   const axisRange = useMemo(() => {
     if (orderMode === 'reading') {
-      if (activeArc) {
-        const min = Math.max(0, activeArc.from);
-        const max = Math.max(min + 1, Math.min(activeArc.to, story.viewChapter));
+      if (chapterWindow.isScoped) {
+        const min =
+          chapterWindow.min === chapterWindow.max
+            ? Math.max(0, chapterWindow.min - 1)
+            : chapterWindow.min;
+        const max = Math.max(min + 1, chapterWindow.max);
         return { min, max };
       }
       return { min: 1, max: Math.max(story.viewChapter, 10) };
@@ -502,18 +607,17 @@ export function EventChartView({
     const min = Math.min(...keys);
     const max = Math.max(...keys, min + 5);
     return { min, max };
-  }, [orderMode, activeArc, story.viewChapter, maxCh, visibleEvents]);
+  }, [orderMode, chapterWindow, story.viewChapter, maxCh, visibleEvents]);
 
-  const toPercent = (value: number): number => {
-    const span = Math.max(1, axisRange.max - axisRange.min);
-    return Math.max(0, Math.min(100, ((value - axisRange.min) / span) * 100));
-  };
+  const toPercent = useCallback(
+    (value: number): number => toAxisPercent(value, axisRange.min, axisRange.max, sortDirection),
+    [axisRange.min, axisRange.max, sortDirection],
+  );
 
   const timelineWidthPx = Math.round(860 * zoom);
 
   // Pin lane picker matches
   const pinCandidates = useMemo(() => {
-    const pinnedSet = new Set(pinnedEntryIds);
     const q = normalizeName(pinQuery);
     return visibleEntries
       .filter((s) => !s.kind.isTimeline && !pinnedSet.has(s.entry.id))
@@ -524,13 +628,12 @@ export function EventChartView({
           s.aliases.some((a) => normalizeName(a.name).includes(q)),
       )
       .slice(0, 12);
-  }, [visibleEntries, pinnedEntryIds, pinQuery]);
+  }, [visibleEntries, pinnedSet, pinQuery]);
 
-  // Chronological Feed grouping: Arc sections -> Chapter blocks
+  // Chronological Feed grouping: Arc sections -> Chapter blocks (respecting sortDirection)
   const feedSections = useMemo(() => {
     if (viewMode !== 'feed') return [];
 
-    // Collect chapters with events, journals, or filtered changes
     const eventsByCh = new Map<number, EventRecord[]>();
     for (const ev of visibleEvents) {
       const key = orderMode === 'reading' ? ev.chapter : (ev.timeKey ?? ev.chapter);
@@ -539,15 +642,31 @@ export function EventChartView({
       eventsByCh.set(key, list);
     }
 
-    const changesByCh = new Map<number, Array<{ entry: Entry; kind: Kind | undefined; text: string; op: LogOp }>>();
+    const changesByCh = new Map<
+      number,
+      Array<{ entry: Entry; kind: Kind | undefined; text: string; op: LogOp }>
+    >();
     if (showChanges && orderMode === 'reading') {
       for (const op of index.opsByChapter) {
         if (op.chapter > story.viewChapter) continue;
-        if (activeArc && (op.chapter < activeArc.from || op.chapter > activeArc.to)) continue;
+        if (
+          chapterWindow.isScoped &&
+          (op.chapter < chapterWindow.min || op.chapter > chapterWindow.max)
+        ) {
+          continue;
+        }
         if (!op.entryId || !TRACKED_CHANGE_OPS.has(op.op)) continue;
+        if (pinnedOnly && pinnedSet.size > 0 && !pinnedSet.has(op.entryId)) continue;
         const entry = entriesById.get(op.entryId);
         if (!entry || entry.deletedAt !== null) continue;
-        if (laneKindId && entry.kindId !== laneKindId && !pinnedEntryIds.includes(entry.id)) continue;
+        if (
+          !(pinnedOnly && pinnedSet.size > 0) &&
+          laneKindId &&
+          entry.kindId !== laneKindId &&
+          !pinnedSet.has(entry.id)
+        ) {
+          continue;
+        }
         const kind = kindsById.get(entry.kindId);
         const text = describeLogOp(op, entriesById, kindsById, relsById);
         if (normQuery) {
@@ -565,17 +684,16 @@ export function EventChartView({
     }
 
     const allKeys = new Set<number>([...eventsByCh.keys(), ...changesByCh.keys()]);
-    if (orderMode === 'reading' && !normQuery && !laneKindId) {
+    if (orderMode === 'reading' && !normQuery && !laneKindId && !(pinnedOnly && pinnedSet.size > 0)) {
       for (const ch of index.chapters.keys()) {
         if (ch > story.viewChapter) continue;
-        if (activeArc && (ch < activeArc.from || ch > activeArc.to)) continue;
+        if (chapterWindow.isScoped && (ch < chapterWindow.min || ch > chapterWindow.max)) continue;
         allKeys.add(ch);
       }
     }
 
-    const sortedKeys = Array.from(allKeys).sort((a, b) => a - b);
+    const sortedKeys = sortTimelineNumbers(Array.from(allKeys), sortDirection);
 
-    // Group into Arc buckets (or a single bucket in chronological mode / no arcs)
     type ChapterBlock = {
       key: number;
       journalTitle?: string;
@@ -600,12 +718,14 @@ export function EventChartView({
 
     for (const key of sortedKeys) {
       const journal = orderMode === 'reading' ? index.chapters.get(key) : undefined;
+      const rawEvents = eventsByCh.get(key) ?? [];
+      const rawChanges = changesByCh.get(key) ?? [];
       const block: ChapterBlock = {
         key,
         journalTitle: journal?.title,
         journalSummary: journal?.summary,
-        events: eventsByCh.get(key) ?? [],
-        changes: changesByCh.get(key) ?? [],
+        events: sortDirection === 'desc' ? rawEvents.slice().reverse() : rawEvents,
+        changes: sortDirection === 'desc' ? rawChanges.slice().reverse() : rawChanges,
       };
 
       const arc = findArcForChapter(key);
@@ -635,6 +755,7 @@ export function EventChartView({
     viewMode,
     visibleEvents,
     orderMode,
+    sortDirection,
     showChanges,
     index.opsByChapter,
     index.chapters,
@@ -642,25 +763,20 @@ export function EventChartView({
     story.viewChapter,
     story.features.arcs,
     story.vocabulary.unitShort,
-    activeArc,
+    chapterWindow,
+    pinnedOnly,
+    pinnedSet,
     entriesById,
     kindsById,
     relsById,
     laneKindId,
-    pinnedEntryIds,
     normQuery,
   ]);
 
-  const tickValues = useMemo(() => {
-    const count = zoom >= 2 ? 9 : zoom >= 1.25 ? 7 : 5;
-    const out: Array<{ frac: number; val: number }> = [];
-    for (let i = 0; i < count; i++) {
-      const frac = i / (count - 1);
-      const val = Math.round(axisRange.min + frac * (axisRange.max - axisRange.min));
-      out.push({ frac, val });
-    }
-    return out;
-  }, [axisRange, zoom]);
+  const tickValues = useMemo(
+    () => computeTimelineTicks(axisRange.min, axisRange.max, zoom, sortDirection),
+    [axisRange.min, axisRange.max, zoom, sortDirection],
+  );
 
   const toggleArcCollapse = (id: string) => {
     setCollapsedArcs((prev) => {
@@ -671,29 +787,215 @@ export function EventChartView({
     });
   };
 
+  const allFeedSectionsCollapsed =
+    feedSections.length > 0 && feedSections.every((s) => collapsedArcs.has(s.id));
+
+  const toggleAllFeedSections = () => {
+    if (allFeedSectionsCollapsed) {
+      setCollapsedArcs(new Set());
+    } else {
+      setCollapsedArcs(new Set(feedSections.map((s) => s.id)));
+    }
+  };
+
+  const scrollChartToChapter = useCallback(
+    (targetCh: number) => {
+      const container = chartScrollRef.current;
+      if (!container) return;
+      const pct = toAxisPercent(targetCh, axisRange.min, axisRange.max, sortDirection);
+      const laneHeaderWidth = window.innerWidth < 640 ? 124 : window.innerWidth < 768 ? 172 : 216;
+      const trackX = (pct / 100) * timelineWidthPx;
+      const targetLeft = Math.max(
+        0,
+        trackX - Math.max(0, container.clientWidth - laneHeaderWidth) / 2,
+      );
+      container.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    },
+    [axisRange.min, axisRange.max, sortDirection, timelineWidthPx],
+  );
+
+  const handleScrollToLatest = useCallback(() => {
+    scrollChartToChapter(Math.min(story.viewChapter, axisRange.max));
+  }, [scrollChartToChapter, story.viewChapter, axisRange.max]);
+
+  const handleJumpToChapter = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const parsed = Number.parseInt(jumpInput.trim(), 10);
+      if (!Number.isFinite(parsed)) return;
+      const target = Math.max(0, Math.min(story.viewChapter, parsed));
+      if (chapterWindow.isScoped && (target < chapterWindow.min || target > chapterWindow.max)) {
+        setSelectedArcId('');
+        setRangePreset('all');
+      }
+
+      if (viewMode === 'swimlanes') {
+        setTimeout(() => scrollChartToChapter(target), 60);
+        return;
+      }
+
+      if (viewMode === 'feed') {
+        const arc =
+          orderMode === 'reading' && story.features.arcs
+            ? index.arcs.find((a) => target >= a.from && target <= a.to) ?? null
+            : null;
+        const secId = arc ? arc.id : '__unassigned__';
+        setCollapsedArcs((prev) => {
+          if (!prev.has(secId)) return prev;
+          const next = new Set(prev);
+          next.delete(secId);
+          return next;
+        });
+        setExpandedFeedArcs((prev) => new Set([...prev, secId]));
+        setHighlightedChapter(target);
+        setTimeout(() => {
+          const exact = document.querySelector(`[data-timeline-ch="${target}"]`);
+          if (exact) {
+            exact.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } else {
+            // Find nearest rendered chapter block if target chapter had no logged items
+            const nodes = Array.from(document.querySelectorAll<HTMLElement>('[data-timeline-ch]'));
+            let nearest: HTMLElement | null = null;
+            let bestDist = Infinity;
+            for (const node of nodes) {
+              const ch = Number(node.dataset.timelineCh);
+              const d = Math.abs(ch - target);
+              if (d < bestDist) {
+                bestDist = d;
+                nearest = node;
+              }
+            }
+            if (nearest) {
+              nearest.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              const nearestCh = Number(nearest.dataset.timelineCh);
+              if (Number.isFinite(nearestCh)) setHighlightedChapter(nearestCh);
+            }
+          }
+        }, 90);
+      }
+    },
+    [
+      jumpInput,
+      story.viewChapter,
+      chapterWindow,
+      viewMode,
+      scrollChartToChapter,
+      orderMode,
+      story.features.arcs,
+      index.arcs,
+    ],
+  );
+
+  useEffect(() => {
+    if (highlightedChapter === null) return;
+    const t = window.setTimeout(() => setHighlightedChapter(null), 2600);
+    return () => window.clearTimeout(t);
+  }, [highlightedChapter]);
+
+  const handleChartPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button, a, input')) return;
+    const el = chartScrollRef.current;
+    if (!el) return;
+    chartDragRef.current = { active: true, startX: e.clientX, scrollLeft: el.scrollLeft };
+    el.setPointerCapture(e.pointerId);
+  };
+
+  const handleChartPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!chartDragRef.current.active) return;
+    const el = chartScrollRef.current;
+    if (!el) return;
+    el.scrollLeft = chartDragRef.current.scrollLeft - (e.clientX - chartDragRef.current.startX);
+  };
+
+  const handleChartPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!chartDragRef.current.active) return;
+    chartDragRef.current.active = false;
+    const el = chartScrollRef.current;
+    if (el && el.hasPointerCapture(e.pointerId)) {
+      el.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    Boolean(selectedArcId) ||
+    rangePreset !== 'all' ||
+    pinnedOnly ||
+    Boolean(laneKindId);
+
+  const resetAllFilters = () => {
+    setSearchQuery('');
+    setSelectedArcId('');
+    setRangePreset('all');
+    setPinnedOnly(false);
+    setLaneKindId('');
+  };
+
   const defaultLaneKindId = kinds.find((k) => !k.isTimeline)?.id ?? '';
   const activeMobileFilterCount =
     (laneKindId !== defaultLaneKindId ? 1 : 0) +
     (pinnedEntryIds.length > 0 ? 1 : 0) +
+    (pinnedOnly ? 1 : 0) +
     (orderMode === 'chronological' ? 1 : 0);
 
   return (
     <div className="flex flex-col gap-3.5 sm:gap-4 min-w-0">
       {/* Header Row */}
-      <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-2.5 lg:flex-row lg:items-end lg:justify-between">
         <div className="min-w-0">
-          <h1 className="font-display text-2xl font-semibold text-[var(--ink)]">Timeline</h1>
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="font-display text-2xl font-semibold text-[var(--ink)]">Timeline</h1>
+            <div className="flex sm:hidden items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSortDirection((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                aria-pressed={sortDirection === 'desc'}
+                aria-label={
+                  sortDirection === 'desc'
+                    ? 'Showing newest first. Switch to oldest first.'
+                    : 'Showing oldest first. Switch to newest first.'
+                }
+                className={`inline-flex items-center justify-center gap-1 rounded-xl border px-2.5 py-1.5 min-h-[38px] text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                  sortDirection === 'desc'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]'
+                }`}
+              >
+                {sortDirection === 'desc' ? (
+                  <>
+                    <ArrowDownWideNarrow className="h-3.5 w-3.5 shrink-0" />
+                    <span>Newest</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowUpNarrowWide className="h-3.5 w-3.5 shrink-0" />
+                    <span>Oldest</span>
+                  </>
+                )}
+              </button>
+              {onOpenCaptureAtChapter && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCaptureAtChapter(story.viewChapter)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 min-h-[38px] text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  Log
+                </button>
+              )}
+            </div>
+          </div>
           <p className="text-xs text-[var(--ink-muted)] mt-0.5 tabular-nums truncate">
             {visibleEvents.length} {visibleEvents.length === 1 ? 'event' : 'events'} ·{' '}
-            {totalMatchingLanes} active {totalMatchingLanes === 1 ? 'lane' : 'lanes'}
-            {activeArc
-              ? ` · ${activeArc.name} (${formatUnitLabel(story.vocabulary.unitShort, activeArc.from)}–${formatUnitLabel(story.vocabulary.unitShort, activeArc.to)})`
-              : ` · Up to ${formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)}`}
+            {totalMatchingLanes} active {totalMatchingLanes === 1 ? 'lane' : 'lanes'} ·{' '}
+            {chapterWindow.label}
+            {sortDirection === 'desc' ? ' · Newest first' : ''}
           </p>
         </div>
 
-        {/* View Mode Switcher: Feed / Swimlanes / Matrix / Diff */}
-        <div className="flex items-center gap-2 min-w-0">
+        {/* View Mode Switcher + Universal Chronology Reverse Toggle */}
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <div className="grid grid-cols-4 sm:inline-flex w-full sm:w-auto rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-xs">
             <button
               type="button"
@@ -745,6 +1047,36 @@ export function EventChartView({
             </button>
           </div>
 
+          {/* 1-Tap Reverse Chronology Toggle (Tablet/Desktop inline across all 4 views) */}
+          <button
+            type="button"
+            onClick={() => setSortDirection((d) => (d === 'asc' ? 'desc' : 'asc'))}
+            aria-pressed={sortDirection === 'desc'}
+            aria-label={
+              sortDirection === 'desc'
+                ? 'Showing newest first. Switch to oldest first.'
+                : 'Showing oldest first. Switch to newest first.'
+            }
+            title="Reverse timeline order (useful to recap recent chapters)"
+            className={`hidden sm:inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              sortDirection === 'desc'
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
+            }`}
+          >
+            {sortDirection === 'desc' ? (
+              <>
+                <ArrowDownWideNarrow className="h-3.5 w-3.5 shrink-0" />
+                <span>Newest first</span>
+              </>
+            ) : (
+              <>
+                <ArrowUpNarrowWide className="h-3.5 w-3.5 shrink-0" />
+                <span>Oldest first</span>
+              </>
+            )}
+          </button>
+
           {(viewMode === 'swimlanes' || viewMode === 'feed') && (
             <div className="hidden md:inline-flex rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-xs shrink-0">
               <button
@@ -773,60 +1105,101 @@ export function EventChartView({
               </button>
             </div>
           )}
+
+          {onOpenCaptureAtChapter && (
+            <button
+              type="button"
+              onClick={() => onOpenCaptureAtChapter(story.viewChapter)}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+              Log {formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)}
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Quick Arc / Volume Jump Strip (One-tap scoping on mobile & desktop for multi-arc stories) */}
-      {(viewMode === 'swimlanes' || viewMode === 'feed') &&
-        story.features.arcs &&
-        index.arcs.length > 0 &&
-        orderMode === 'reading' && (
-          <div
-            role="tablist"
-            aria-label={`Jump to ${story.vocabulary.arcPlural.toLowerCase()}`}
-            className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 -mx-1 px-1"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!selectedArcId}
-              onClick={() => setSelectedArcId('')}
-              className={`shrink-0 inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 min-h-[36px] text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                !selectedArcId
-                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-2xs'
-                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-              }`}
-            >
-              All {story.vocabulary.arcPlural}
-            </button>
-            {index.arcs.map((arc) => {
-              const isSelected = selectedArcId === arc.id;
-              return (
-                <button
-                  key={arc.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  onClick={() => setSelectedArcId(isSelected ? '' : arc.id)}
-                  className={`shrink-0 inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 min-h-[36px] text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                    isSelected
-                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
-                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]/60'
-                  }`}
-                >
-                  <span
-                    className="h-2 w-2 rounded-full shrink-0"
-                    style={{ backgroundColor: arc.color }}
-                  />
-                  <span>{arc.name}</span>
-                  <span className="text-[10.5px] opacity-70 tabular-nums">
-                    {arc.from}–{arc.to}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+      {/* Quick Recall Windows + Arc / Volume Jump Strip (Always available in reading order) */}
+      {(viewMode === 'swimlanes' || viewMode === 'feed') && orderMode === 'reading' && (
+        <div
+          role="tablist"
+          aria-label="Timeline chapter window and story arcs"
+          className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 -mx-1 px-1"
+        >
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'last1', label: `Last 1` },
+              { id: 'last5', label: `Last 5` },
+              { id: 'last10', label: `Last 10` },
+              { id: 'last25', label: `Last 25` },
+            ] as const
+          ).map((preset) => {
+            const isSelected = !selectedArcId && rangePreset === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => {
+                  setSelectedArcId('');
+                  setRangePreset(preset.id);
+                }}
+                className={`shrink-0 inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 min-h-[38px] sm:min-h-[34px] text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-2xs'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+
+          {story.features.arcs && index.arcs.length > 0 && (
+            <>
+              <span
+                aria-hidden="true"
+                className="mx-0.5 h-5 w-px shrink-0 bg-[var(--border)]"
+              />
+              {(sortDirection === 'desc' ? index.arcs.slice().reverse() : index.arcs).map((arc) => {
+                const isSelected = selectedArcId === arc.id;
+                return (
+                  <button
+                    key={arc.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => {
+                      if (isSelected) {
+                        setSelectedArcId('');
+                      } else {
+                        setRangePreset('all');
+                        setSelectedArcId(arc.id);
+                      }
+                    }}
+                    className={`shrink-0 inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 min-h-[38px] sm:min-h-[34px] text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                        : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]/60'
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: arc.color }}
+                    />
+                    <span>{arc.name}</span>
+                    <span className="text-[10.5px] opacity-70 tabular-nums">
+                      {arc.from}–{arc.to}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Unified Filter & Scale Toolbar (Compact collapsible on mobile, single-row on desktop) */}
       {(viewMode === 'swimlanes' || viewMode === 'feed') && (
@@ -843,6 +1216,34 @@ export function EventChartView({
               className="flex-1 min-w-0"
             />
 
+            {/* Quick Jump-to-Chapter (Desktop inline) */}
+            {orderMode === 'reading' && (
+              <form
+                onSubmit={handleJumpToChapter}
+                className="hidden lg:inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 gap-1.5 shrink-0 focus-within:border-[var(--accent)]"
+              >
+                <LocateFixed className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                <input
+                  type="number"
+                  min={0}
+                  max={story.viewChapter}
+                  value={jumpInput}
+                  onChange={(e) => setJumpInput(e.target.value)}
+                  placeholder={`Jump ${story.vocabulary.unitShort}…`}
+                  aria-label={`Jump to ${story.vocabulary.unitSingular.toLowerCase()}`}
+                  className="w-16 bg-transparent text-xs tabular-nums text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                />
+                {jumpInput.trim() && (
+                  <button
+                    type="submit"
+                    className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--surface)] cursor-pointer"
+                  >
+                    Go
+                  </button>
+                )}
+              </form>
+            )}
+
             {/* Quick Changes toggle (1 tap on both mobile & desktop) */}
             <button
               type="button"
@@ -855,7 +1256,10 @@ export function EventChartView({
               }`}
               title="Toggle state and link change logs on timeline"
             >
-              <span>{showChanges ? 'Events + Updates' : 'Events only'}</span>
+              <span className="hidden sm:inline">
+                {showChanges ? 'Events + Updates' : 'Events only'}
+              </span>
+              <span className="sm:hidden">{showChanges ? '+ Updates' : 'Events'}</span>
             </button>
 
             {/* Mobile Filter Drawer Trigger */}
@@ -972,19 +1376,49 @@ export function EventChartView({
                       )}
                     </div>
                     {pinnedEntryIds.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setPinnedEntryIds([])}
-                        className="mt-2 w-full rounded-lg border border-[var(--border)] py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
-                      >
-                        Clear all pinned
-                      </button>
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setPinnedOnly((v) => !v)}
+                          aria-pressed={pinnedOnly}
+                          className={`flex-1 rounded-lg border py-1 text-[11px] font-medium cursor-pointer ${
+                            pinnedOnly
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-[var(--border)] text-[var(--ink)] hover:border-[var(--accent)]'
+                          }`}
+                        >
+                          {pinnedOnly ? 'Pinned only: On' : 'Focus pinned'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPinnedEntryIds([])}
+                          className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}
               </div>
 
-              {/* Zoom controls (Swimlanes only) */}
+              {pinnedEntryIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPinnedOnly((v) => !v)}
+                  aria-pressed={pinnedOnly}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    pinnedOnly
+                      ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                      : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                  title="Show only events and updates involving pinned entries"
+                >
+                  Pinned only
+                </button>
+              )}
+
+              {/* Zoom & Latest jump controls (Swimlanes only) */}
               {viewMode === 'swimlanes' && (
                 <div className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5">
                   <button
@@ -995,9 +1429,14 @@ export function EventChartView({
                   >
                     <ZoomOut className="h-3.5 w-3.5" />
                   </button>
-                  <span className="px-1.5 text-[11px] font-medium tabular-nums text-[var(--ink-muted)]">
+                  <button
+                    type="button"
+                    onClick={() => setZoom(1)}
+                    title="Reset zoom to 100%"
+                    className="rounded px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                  >
                     {Math.round(zoom * 100)}%
-                  </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setZoom((z) => Math.min(6, Number((z + 0.5).toFixed(2))))}
@@ -1006,6 +1445,16 @@ export function EventChartView({
                   >
                     <ZoomIn className="h-3.5 w-3.5" />
                   </button>
+                  {orderMode === 'reading' && (
+                    <button
+                      type="button"
+                      onClick={handleScrollToLatest}
+                      title={`Scroll chart to ${formatUnitLabel(story.vocabulary.unitShort, story.viewChapter)}`}
+                      className="ml-0.5 border-l border-[var(--border)] pl-1.5 pr-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:underline whitespace-nowrap cursor-pointer"
+                    >
+                      Latest
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1014,12 +1463,37 @@ export function EventChartView({
           {/* Mobile collapsible secondary filters panel */}
           {mobileFiltersOpen && (
             <div className="md:hidden flex flex-col gap-2.5 pt-2 border-t border-[var(--border)]">
+              {/* Jump-to-chapter on mobile */}
+              {orderMode === 'reading' && (
+                <form onSubmit={handleJumpToChapter} className="flex items-center gap-2">
+                  <div className="flex flex-1 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] px-3 min-h-[40px] focus-within:border-[var(--accent)]">
+                    <LocateFixed className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
+                    <input
+                      type="number"
+                      min={0}
+                      max={story.viewChapter}
+                      value={jumpInput}
+                      onChange={(e) => setJumpInput(e.target.value)}
+                      placeholder={`Jump to ${story.vocabulary.unitSingular.toLowerCase()} (0–${story.viewChapter})`}
+                      aria-label={`Jump to ${story.vocabulary.unitSingular.toLowerCase()}`}
+                      className="w-full bg-transparent text-xs tabular-nums text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3.5 min-h-[40px] text-xs font-semibold text-[var(--accent)] shrink-0 cursor-pointer"
+                  >
+                    Jump
+                  </button>
+                </form>
+              )}
+
               <div className="flex flex-wrap items-center gap-2">
                 <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => setOrderMode('reading')}
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap cursor-pointer ${
+                    className={`inline-flex items-center gap-1 min-h-[36px] rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap cursor-pointer ${
                       orderMode === 'reading'
                         ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
                         : 'text-[var(--ink-muted)]'
@@ -1031,7 +1505,7 @@ export function EventChartView({
                   <button
                     type="button"
                     onClick={() => setOrderMode('chronological')}
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap cursor-pointer ${
+                    className={`inline-flex items-center gap-1 min-h-[36px] rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap cursor-pointer ${
                       orderMode === 'chronological'
                         ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
                         : 'text-[var(--ink-muted)]'
@@ -1065,17 +1539,33 @@ export function EventChartView({
 
               {/* Pin entries to compare on mobile */}
               <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between text-[11px] font-medium text-[var(--ink-muted)]">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--ink-muted)]">
                   <span>Pin entries to compare lanes</span>
-                  {pinnedEntryIds.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPinnedEntryIds([])}
-                      className="text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      Clear ({pinnedEntryIds.length})
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {pinnedEntryIds.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setPinnedOnly((v) => !v)}
+                          aria-pressed={pinnedOnly}
+                          className={`rounded-lg border px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                            pinnedOnly
+                              ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                              : 'border-[var(--border)] text-[var(--ink)]'
+                          }`}
+                        >
+                          Pinned only
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPinnedEntryIds([])}
+                          className="text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          Clear ({pinnedEntryIds.length})
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
                 <SearchInput
                   value={pinQuery}
@@ -1095,7 +1585,7 @@ export function EventChartView({
                           setPinnedEntryIds((prev) => [...prev, snap.entry.id]);
                           setPinQuery('');
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-[var(--ink)] cursor-pointer"
                       >
                         <Pin className="h-3 w-3 text-[var(--accent)]" />
                         {snap.entry.name}
@@ -1474,14 +1964,21 @@ export function EventChartView({
           <div className="flex md:hidden items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-[var(--ink-muted)] tabular-nums">
               {lanes.length} {lanes.length === 1 ? 'lane' : 'lanes'} ·{' '}
-              {formatUnitLabel(story.vocabulary.unitShort, axisRange.min)}–
-              {formatUnitLabel(story.vocabulary.unitShort, axisRange.max)}
+              {formatUnitLabel(
+                story.vocabulary.unitShort,
+                sortDirection === 'desc' ? axisRange.max : axisRange.min,
+              )}
+              –
+              {formatUnitLabel(
+                story.vocabulary.unitShort,
+                sortDirection === 'desc' ? axisRange.min : axisRange.max,
+              )}
             </span>
             <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setMobileSwimlaneLayout('cards')}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium cursor-pointer ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 min-h-[34px] font-medium cursor-pointer ${
                   mobileSwimlaneLayout === 'cards'
                     ? 'bg-[var(--surface)] text-[var(--ink)] shadow-2xs'
                     : 'text-[var(--ink-muted)]'
@@ -1493,7 +1990,7 @@ export function EventChartView({
               <button
                 type="button"
                 onClick={() => setMobileSwimlaneLayout('chart')}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium cursor-pointer ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 min-h-[34px] font-medium cursor-pointer ${
                   mobileSwimlaneLayout === 'chart'
                     ? 'bg-[var(--surface)] text-[var(--ink)] shadow-2xs'
                     : 'text-[var(--ink-muted)]'
@@ -1510,13 +2007,11 @@ export function EventChartView({
             <div className="flex md:hidden flex-col gap-3">
               {lanes.map((lane) => {
                 const isExpanded = expandedCardLanes.has(lane.id);
-                const sortedEvents = lane.events
-                  .slice()
-                  .sort((a, b) =>
-                    orderMode === 'reading'
-                      ? a.chapter - b.chapter
-                      : (a.timeKey ?? a.chapter) - (b.timeKey ?? b.chapter),
-                  );
+                const sortedEvents = lane.events.slice().sort((a, b) => {
+                  const ka = orderMode === 'reading' ? a.chapter : (a.timeKey ?? a.chapter);
+                  const kb = orderMode === 'reading' ? b.chapter : (b.timeKey ?? b.chapter);
+                  return sortDirection === 'desc' ? kb - ka : ka - kb;
+                });
                 const shownEvents = isExpanded ? sortedEvents : sortedEvents.slice(0, 4);
                 const ek = lane.entryId
                   ? kindsById.get(entriesById.get(lane.entryId)?.kindId ?? '')
@@ -1627,13 +2122,23 @@ export function EventChartView({
                       <div className="flex items-center justify-between text-[10px] font-mono-code tabular-nums text-[var(--ink-muted)]">
                         <span>
                           {orderMode === 'reading'
-                            ? formatUnitLabel(story.vocabulary.unitShort, axisRange.min)
-                            : axisRange.min}
+                            ? formatUnitLabel(
+                                story.vocabulary.unitShort,
+                                sortDirection === 'desc' ? axisRange.max : axisRange.min,
+                              )
+                            : sortDirection === 'desc'
+                              ? axisRange.max
+                              : axisRange.min}
                         </span>
                         <span>
                           {orderMode === 'reading'
-                            ? formatUnitLabel(story.vocabulary.unitShort, axisRange.max)
-                            : axisRange.max}
+                            ? formatUnitLabel(
+                                story.vocabulary.unitShort,
+                                sortDirection === 'desc' ? axisRange.min : axisRange.max,
+                              )
+                            : sortDirection === 'desc'
+                              ? axisRange.min
+                              : axisRange.max}
                         </span>
                       </div>
                     </div>
@@ -1741,40 +2246,68 @@ export function EventChartView({
               mobileSwimlaneLayout === 'chart' ? 'block' : 'hidden md:block'
             } rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden`}
           >
-            {/* Mobile Chart Zoom Strip */}
+            {/* Mobile Chart Zoom & Jump Strip */}
             <div className="flex md:hidden items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1.5 text-[11px] text-[var(--ink-muted)]">
-              <span>Swipe sideways to pan</span>
-              <div className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.max(0.75, Number((z - 0.25).toFixed(2))))}
-                  className="rounded p-1 text-[var(--ink)] cursor-pointer"
-                  aria-label="Zoom out chart"
-                >
-                  <ZoomOut className="h-3.5 w-3.5" />
-                </button>
-                <span className="px-1.5 font-mono-code tabular-nums">{Math.round(zoom * 100)}%</span>
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.min(6, Number((z + 0.5).toFixed(2))))}
-                  className="rounded p-1 text-[var(--ink)] cursor-pointer"
-                  aria-label="Zoom in chart"
-                >
-                  <ZoomIn className="h-3.5 w-3.5" />
-                </button>
+              <span className="truncate">Swipe sideways to pan</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {orderMode === 'reading' && (
+                  <button
+                    type="button"
+                    onClick={handleScrollToLatest}
+                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] cursor-pointer"
+                  >
+                    Latest
+                  </button>
+                )}
+                <div className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setZoom((z) => Math.max(0.75, Number((z - 0.25).toFixed(2))))}
+                    className="rounded p-1 text-[var(--ink)] cursor-pointer"
+                    aria-label="Zoom out chart"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setZoom(1)}
+                    className="px-1.5 font-mono-code tabular-nums text-[var(--ink)] cursor-pointer"
+                    aria-label="Reset zoom to 100%"
+                  >
+                    {Math.round(zoom * 100)}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setZoom((z) => Math.min(6, Number((z + 0.5).toFixed(2))))}
+                    className="rounded p-1 text-[var(--ink)] cursor-pointer"
+                    aria-label="Zoom in chart"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div className="overflow-x-auto">
+            <div
+              ref={chartScrollRef}
+              onPointerDown={handleChartPointerDown}
+              onPointerMove={handleChartPointerMove}
+              onPointerUp={handleChartPointerUp}
+              onPointerCancel={handleChartPointerUp}
+              className="overflow-x-auto md:cursor-grab md:active:cursor-grabbing select-none"
+            >
               <div style={{ width: `${timelineWidthPx + 216}px`, minWidth: '100%' }}>
                 {/* Axis Header + Clickable Arc Bands */}
                 <div className="flex border-b border-[var(--border)] bg-[var(--surface-subtle)]">
                   <div className="sticky left-0 z-20 w-[124px] sm:w-[172px] md:w-[216px] shrink-0 border-r border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 md:px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-[var(--ink-muted)]">
                     <span>Lane</span>
-                    {activeArc && (
+                    {(activeArc || rangePreset !== 'all') && (
                       <button
                         type="button"
-                        onClick={() => setSelectedArcId('')}
+                        onClick={() => {
+                          setSelectedArcId('');
+                          setRangePreset('all');
+                        }}
                         className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
                       >
                         All
@@ -1783,24 +2316,29 @@ export function EventChartView({
                   </div>
 
                   <div className="relative flex-1 h-12">
-                    {/* Arc color bands (click to zoom directly into an Arc) */}
+                    {/* Arc color bands (click to zoom directly into an Arc; supports both asc & desc) */}
                     {story.features.arcs &&
                       orderMode === 'reading' &&
                       index.arcs.map((arc) => {
                         const clampedStart = Math.max(arc.from, axisRange.min);
                         const clampedEnd = Math.min(arc.to, axisRange.max);
                         if (clampedEnd <= clampedStart) return null;
-                        const left = toPercent(clampedStart);
-                        const right = toPercent(clampedEnd);
+                        const p1 = toPercent(clampedStart);
+                        const p2 = toPercent(clampedEnd);
+                        const left = Math.min(p1, p2);
+                        const width = Math.max(2, Math.abs(p2 - p1));
                         const isCurrentArc = selectedArcId === arc.id;
                         return (
                           <button
                             key={arc.id}
                             type="button"
-                            onClick={() => setSelectedArcId(isCurrentArc ? '' : arc.id)}
+                            onClick={() => {
+                              setRangePreset('all');
+                              setSelectedArcId(isCurrentArc ? '' : arc.id);
+                            }}
                             style={{
                               left: `${left}%`,
-                              width: `${Math.max(2, right - left)}%`,
+                              width: `${width}%`,
                               backgroundColor: isCurrentArc ? `${arc.color}36` : `${arc.color}1c`,
                               borderBottomColor: arc.color,
                             }}
@@ -1822,7 +2360,7 @@ export function EventChartView({
                             : '-translate-x-1/2';
                       return (
                         <span
-                          key={idx}
+                          key={`${tk.val}_${idx}`}
                           style={
                             idx === 0
                               ? undefined
@@ -1863,6 +2401,7 @@ export function EventChartView({
                       axisRange.min,
                       axisRange.max,
                       timelineWidthPx,
+                      sortDirection,
                     );
                     const hasChanges = showChanges && lane.changeClusters.length > 0;
                     const trackHeightPx = Math.max(
@@ -2061,15 +2600,52 @@ export function EventChartView({
 
       {/* CHRONOLOGICAL FEED VIEW */}
       {viewMode === 'feed' && (
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-3.5">
+          {feedSections.length > 1 && (
+            <div className="flex items-center justify-between gap-2 px-0.5 text-xs text-[var(--ink-muted)]">
+              <span className="tabular-nums">
+                {feedSections.length} sections ·{' '}
+                {feedSections.reduce((sum, s) => sum + s.chapters.length, 0)}{' '}
+                {story.vocabulary.unitPlural.toLowerCase()}
+              </span>
+              <button
+                type="button"
+                onClick={toggleAllFeedSections}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
+              >
+                {allFeedSectionsCollapsed ? (
+                  <>
+                    <ChevronsUpDown className="h-3.5 w-3.5" />
+                    Expand all
+                  </>
+                ) : (
+                  <>
+                    <ChevronsDownUp className="h-3.5 w-3.5" />
+                    Collapse all
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
           {feedSections.length === 0 ? (
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center flex flex-col items-center gap-2">
               <p className="text-sm font-medium text-[var(--ink)]">
-                No timeline entries match your current filter.
+                No timeline entries match your current window or filter.
               </p>
-              <p className="text-xs text-[var(--ink-muted)] mt-1">
-                Try clearing the search query or switching to All {story.vocabulary.unitPlural.toLowerCase()}.
+              <p className="text-xs text-[var(--ink-muted)]">
+                Try broadening the chapter range or clearing active filters.
               </p>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="mt-1 inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset filters
+                </button>
+              )}
             </div>
           ) : (
             feedSections.map((sec) => {
@@ -2119,178 +2695,208 @@ export function EventChartView({
 
                   {!isCollapsed && (
                     <div className="divide-y divide-[var(--border)]">
-                      {visibleChapters.map((chBlock) => (
-                        <div
-                          key={chBlock.key}
-                          className="relative pl-6 pr-3.5 sm:px-4 py-3.5 flex flex-col gap-2.5"
-                        >
-                          {/* Subtle vertical timeline rail on mobile */}
-                          <span
-                            aria-hidden="true"
-                            className="sm:hidden absolute left-[11px] top-0 bottom-0 w-px bg-[var(--border)]"
-                          />
-                          <span
-                            aria-hidden="true"
-                            style={{ backgroundColor: sec.color }}
-                            className="sm:hidden absolute left-[8px] top-[18px] h-[7px] w-[7px] rounded-full ring-2 ring-[var(--surface)]"
-                          />
-                          <div className="flex items-baseline justify-between gap-2">
-                            <div className="flex flex-wrap items-baseline gap-2 min-w-0">
-                              <button
-                                type="button"
-                                onClick={() => onOpenChapterPage(chBlock.key)}
-                                className="text-xs font-semibold tabular-nums text-[var(--accent)] hover:underline shrink-0"
-                              >
-                                {orderMode === 'reading'
-                                  ? formatUnitLabel(story.vocabulary.unitShort, chBlock.key)
-                                  : `Time ${chBlock.key}`}
-                              </button>
-                              {chBlock.journalTitle && (
-                                <span className="text-sm font-semibold text-[var(--ink)]">
-                                  {chBlock.journalTitle}
-                                </span>
-                              )}
-                            </div>
+                      {visibleChapters.map((chBlock) => {
+                        const isHighlighted = highlightedChapter === chBlock.key;
+                        const isChangesExpanded = expandedChangeChapters.has(chBlock.key);
+                        const shownChanges = isChangesExpanded
+                          ? chBlock.changes
+                          : chBlock.changes.slice(0, 6);
 
-                            <div className="flex items-center gap-2 shrink-0">
-                              {onOpenCaptureAtChapter && orderMode === 'reading' && (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenCaptureAtChapter(chBlock.key)}
-                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent)]"
-                                >
-                                  <Plus className="h-3 w-3" />
-                                  Log
-                                </button>
-                              )}
-                              {orderMode === 'reading' && (
+                        return (
+                          <div
+                            key={chBlock.key}
+                            data-timeline-ch={chBlock.key}
+                            className={`relative pl-6 pr-3.5 sm:px-4 py-3.5 flex flex-col gap-2.5 transition-colors ${
+                              isHighlighted
+                                ? 'bg-[var(--accent-soft)]/35 ring-1 ring-inset ring-[var(--accent)]/50'
+                                : ''
+                            }`}
+                          >
+                            {/* Subtle vertical timeline rail on mobile */}
+                            <span
+                              aria-hidden="true"
+                              className="sm:hidden absolute left-[11px] top-0 bottom-0 w-px bg-[var(--border)]"
+                            />
+                            <span
+                              aria-hidden="true"
+                              style={{ backgroundColor: sec.color }}
+                              className="sm:hidden absolute left-[8px] top-[18px] h-[7px] w-[7px] rounded-full ring-2 ring-[var(--surface)]"
+                            />
+                            <div className="flex items-baseline justify-between gap-2">
+                              <div className="flex flex-wrap items-baseline gap-2 min-w-0">
                                 <button
                                   type="button"
                                   onClick={() => onOpenChapterPage(chBlock.key)}
-                                  className="text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                                  className="text-xs font-semibold tabular-nums text-[var(--accent)] hover:underline shrink-0 cursor-pointer"
                                 >
-                                  Open
+                                  {orderMode === 'reading'
+                                    ? formatUnitLabel(story.vocabulary.unitShort, chBlock.key)
+                                    : `Time ${chBlock.key}`}
                                 </button>
-                              )}
-                            </div>
-                          </div>
+                                {chBlock.journalTitle && (
+                                  <span className="text-sm font-semibold text-[var(--ink)]">
+                                    {chBlock.journalTitle}
+                                  </span>
+                                )}
+                              </div>
 
-                          {chBlock.journalSummary && (
-                            <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                              {chBlock.journalSummary}
-                            </p>
-                          )}
-
-                          {/* Events in this chapter */}
-                          {chBlock.events.length > 0 && (
-                            <div className="flex flex-col gap-2">
-                              {chBlock.events.map((ev) => {
-                                const place = ev.atId ? entriesById.get(ev.atId) : undefined;
-                                const parts = (eventParticipants.get(ev.entryId) ?? [])
-                                  .map((pid) => entriesById.get(pid))
-                                  .filter((e): e is Entry => Boolean(e));
-
-                                return (
-                                  <div
-                                    key={ev.opId}
-                                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/65 px-3 py-2.5 flex flex-col gap-1.5"
-                                  >
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                      <span className="text-sm font-semibold text-[var(--ink)]">
-                                        {ev.title}
-                                      </span>
-                                      <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
-                                        {ev.until !== undefined && ev.until > ev.chapter
-                                          ? formatEventSpan(
-                                              story.vocabulary.unitShort,
-                                              ev.chapter,
-                                              ev.until,
-                                              story.viewChapter,
-                                            )
-                                          : ''}
-                                        {ev.timeLabel
-                                          ? ev.until !== undefined && ev.until > ev.chapter
-                                            ? ` · ${ev.timeLabel}`
-                                            : ev.timeLabel
-                                          : ''}
-                                      </span>
-                                    </div>
-                                    {ev.note && (
-                                      <p className="text-xs text-[var(--ink-muted)]">{ev.note}</p>
-                                    )}
-                                    {(place || parts.length > 0) && (
-                                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                                        {place && (
-                                          <button
-                                            type="button"
-                                            onClick={() => onPeekEntry(place.id)}
-                                            className="inline-flex items-center gap-1 text-[var(--ink-muted)] hover:text-[var(--accent)]"
-                                          >
-                                            <MapPin className="h-3 w-3" />
-                                            {place.name}
-                                          </button>
-                                        )}
-                                        {parts.length > 0 && (
-                                          <div className="flex flex-wrap items-center gap-1.5 text-[var(--ink-muted)]">
-                                            <GitCommit className="h-3 w-3 shrink-0" />
-                                            {parts.map((pe, pi) => (
-                                              <React.Fragment key={pe.id}>
-                                                {pi > 0 && <span>·</span>}
-                                                <button
-                                                  type="button"
-                                                  onClick={() => onPeekEntry(pe.id)}
-                                                  className="font-medium text-[var(--accent)] hover:underline"
-                                                >
-                                                  {pe.name}
-                                                </button>
-                                              </React.Fragment>
-                                            ))}
-                                          </div>
-                                        )}
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          {/* State & link changes in this chapter */}
-                          {chBlock.changes.length > 0 && (
-                            <div className="flex flex-col gap-1 pl-1">
-                              {chBlock.changes.slice(0, 8).map((chg) => (
-                                <div
-                                  key={chg.op.id}
-                                  className="flex items-baseline gap-2 text-xs text-[var(--ink-muted)]"
-                                >
-                                  <span
-                                    className="h-1.5 w-1.5 rounded-full shrink-0 translate-y-[-1px]"
-                                    style={{ backgroundColor: chg.kind?.color ?? 'var(--accent)' }}
-                                  />
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                {onOpenCaptureAtChapter && orderMode === 'reading' && (
                                   <button
                                     type="button"
-                                    onClick={() => onPeekEntry(chg.entry.id)}
-                                    className="font-medium text-[var(--ink)] hover:text-[var(--accent)] shrink-0"
+                                    onClick={() => onOpenCaptureAtChapter(chBlock.key)}
+                                    className="inline-flex items-center gap-1 py-0.5 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent)] cursor-pointer"
                                   >
-                                    {chg.entry.name}
+                                    <Plus className="h-3 w-3" />
+                                    Log
                                   </button>
-                                  <span className="truncate">{chg.text}</span>
-                                </div>
-                              ))}
-                              {chBlock.changes.length > 8 && (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenChapterPage(chBlock.key)}
-                                  className="self-start text-[11px] font-medium text-[var(--accent)] hover:underline mt-0.5"
-                                >
-                                  +{chBlock.changes.length - 8} more updates in{' '}
-                                  {formatUnitLabel(story.vocabulary.unitShort, chBlock.key)}
-                                </button>
-                              )}
+                                )}
+                                {orderMode === 'reading' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenChapterPage(chBlock.key)}
+                                    className="py-0.5 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                                  >
+                                    Open
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          )}
-                        </div>
-                      ))}
+
+                            {chBlock.journalSummary && (
+                              <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
+                                {chBlock.journalSummary}
+                              </p>
+                            )}
+
+                            {/* Events in this chapter */}
+                            {chBlock.events.length > 0 && (
+                              <div className="flex flex-col gap-2">
+                                {chBlock.events.map((ev) => {
+                                  const place = ev.atId ? entriesById.get(ev.atId) : undefined;
+                                  const parts = (eventParticipants.get(ev.entryId) ?? [])
+                                    .map((pid) => entriesById.get(pid))
+                                    .filter((e): e is Entry => Boolean(e));
+
+                                  return (
+                                    <div
+                                      key={ev.opId}
+                                      className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/65 px-3 py-2.5 flex flex-col gap-1.5"
+                                    >
+                                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                        <span className="text-sm font-semibold text-[var(--ink)]">
+                                          {ev.title}
+                                        </span>
+                                        <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                                          {ev.until !== undefined && ev.until > ev.chapter
+                                            ? formatEventSpan(
+                                                story.vocabulary.unitShort,
+                                                ev.chapter,
+                                                ev.until,
+                                                story.viewChapter,
+                                              )
+                                            : ''}
+                                          {ev.timeLabel
+                                            ? ev.until !== undefined && ev.until > ev.chapter
+                                              ? ` · ${ev.timeLabel}`
+                                              : ev.timeLabel
+                                            : ''}
+                                        </span>
+                                      </div>
+                                      {ev.note && (
+                                        <p className="text-xs text-[var(--ink-muted)]">{ev.note}</p>
+                                      )}
+                                      {(place || parts.length > 0) && (
+                                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                                          {place && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onPeekEntry(place.id)}
+                                              className="inline-flex items-center gap-1 text-[var(--ink-muted)] hover:text-[var(--accent)] cursor-pointer"
+                                            >
+                                              <MapPin className="h-3 w-3" />
+                                              {place.name}
+                                            </button>
+                                          )}
+                                          {parts.length > 0 && (
+                                            <div className="flex flex-wrap items-center gap-1.5 text-[var(--ink-muted)]">
+                                              <GitCommit className="h-3 w-3 shrink-0" />
+                                              {parts.map((pe, pi) => (
+                                                <React.Fragment key={pe.id}>
+                                                  {pi > 0 && <span>·</span>}
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => onPeekEntry(pe.id)}
+                                                    className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                                                  >
+                                                    {pe.name}
+                                                  </button>
+                                                </React.Fragment>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* State & link changes in this chapter */}
+                            {chBlock.changes.length > 0 && (
+                              <div className="flex flex-col gap-1 pl-1">
+                                {shownChanges.map((chg) => (
+                                  <div
+                                    key={chg.op.id}
+                                    className="flex items-baseline gap-2 text-xs text-[var(--ink-muted)]"
+                                  >
+                                    <span
+                                      className="h-1.5 w-1.5 rounded-full shrink-0 translate-y-[-1px]"
+                                      style={{ backgroundColor: chg.kind?.color ?? 'var(--accent)' }}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => onPeekEntry(chg.entry.id)}
+                                      className="font-medium text-[var(--ink)] hover:text-[var(--accent)] shrink-0 cursor-pointer"
+                                    >
+                                      {chg.entry.name}
+                                    </button>
+                                    <span className="truncate">{chg.text}</span>
+                                  </div>
+                                ))}
+                                {chBlock.changes.length > 6 && (
+                                  <div className="flex items-center gap-3 mt-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedChangeChapters((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(chBlock.key)) next.delete(chBlock.key);
+                                          else next.add(chBlock.key);
+                                          return next;
+                                        })
+                                      }
+                                      className="text-[11px] font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                                    >
+                                      {isChangesExpanded
+                                        ? 'Show fewer updates'
+                                        : `Show +${chBlock.changes.length - 6} more updates`}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenChapterPage(chBlock.key)}
+                                      className="text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                                    >
+                                      Open {formatUnitLabel(story.vocabulary.unitShort, chBlock.key)}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                       {hiddenChapterCount > 0 && (
                         <div className="px-4 py-2.5 bg-[var(--surface-subtle)]/50">
                           <button
@@ -2325,6 +2931,9 @@ export function EventChartView({
           entries={entries}
           media={media}
           index={index}
+          sortDirection={sortDirection}
+          matrixSort={matrixSort}
+          onMatrixSortChange={setMatrixSort}
           onPeekEntry={onPeekEntry}
           onOpenChapterPage={onOpenChapterPage}
         />
@@ -2338,6 +2947,7 @@ export function EventChartView({
           entries={entries}
           media={media}
           index={index}
+          sortDirection={sortDirection}
           initialEntryId={initialDiffEntryId}
           onPeekEntry={onPeekEntry}
           onOpenEntry={onOpenEntry ?? onPeekEntry}

@@ -1,5 +1,5 @@
 import type { Entry, Kind, RelationType } from '../types/chronicle';
-import { formatReference, quoteString } from '../engine/normalize';
+import { formatReference, normalizeName, quoteString } from '../engine/normalize';
 import {
   formatFormulaValueToken,
   type BatchEntryDraft,
@@ -25,6 +25,10 @@ export interface EnhancedBatchSceneContext {
   /** `"tmp:<tempId>"` or `"ent:<entryId>"` */
   sharedLinkTargetRef?: string | null;
   sharedLinkRole?: string;
+  sharedLinkNote?: string;
+  sharedLinkMode?: 'link' | 'unlink';
+  /** Optional shared note applied to every named entry in the batch */
+  sharedNote?: string;
 }
 
 export interface BatchBuildResult {
@@ -34,12 +38,13 @@ export interface BatchBuildResult {
 }
 
 /**
- * Pure formula builder for Capture → Batch discovery.
+ * Pure formula builder for Capture → Batch discovery & batch profile updates.
  * Supports:
+ * - Full Tap-parity profile fields per row (fields, aliases, description, quotes, notes, rename + keep alias, active unlinks)
  * - Multiple Timeline Event Kinds (emits `EVENT("Title", ..., kind: "<KindName>")`)
  * - Mandatory event title validation when shared scene event is active
  * - Batch-created locations (`tmp:<tempId>`) AND existing locations (`ent:<entryId>`) in `at:`
- * - Shared context links & explicit inter-entry connections
+ * - Shared context links/unlinks, shared notes & explicit inter-entry connections (link or unlink)
  */
 export function buildEnhancedBatchFormulas(params: {
   drafts: BatchEntryDraft[];
@@ -99,7 +104,7 @@ export function buildEnhancedBatchFormulas(params: {
     });
   };
 
-  // 1. Create / describe each draft entry + its kind-adapted fields & aliases
+  // 1. Create / describe each draft entry + its kind-adapted fields, aliases, quotes, notes & row unlinks
   for (const d of drafts) {
     const name = d.name.trim();
     if (!name) continue;
@@ -168,6 +173,29 @@ export function buildEnhancedBatchFormulas(params: {
         );
       }
     }
+
+    for (const rawQuote of d.quotes ?? []) {
+      const q = rawQuote.trim();
+      if (!q) continue;
+      pushLine(`QUOTE(${ref}, ${quoteString(q)})`, `Quote from ${name}`, false);
+    }
+
+    for (const rawNote of d.notes ?? []) {
+      const n = rawNote.trim();
+      if (!n) continue;
+      pushLine(`NOTE(${ref}, ${quoteString(n)})`, `Note on ${name}`, false);
+    }
+
+    for (const ul of d.unlinks ?? []) {
+      const rel = relsById.get(ul.relationTypeId);
+      const target = resolveRefToken(`ent:${ul.targetEntryId}`);
+      if (!rel || !target) continue;
+      pushLine(
+        `UNLINK(${ref}, ${quoteString(rel.name)}, ${target.token})`,
+        `End ${name} ${rel.phrases[0] || rel.name} ${target.displayName}`,
+        false,
+      );
+    }
   }
 
   // 2. Shared Scene Event (canonical EVENT(...) so custom timeline kind + batch-created at: location both work cleanly)
@@ -193,7 +221,6 @@ export function buildEnhancedBatchFormulas(params: {
       if (!d.name.trim()) continue;
       const k = kindsById.get(d.kindId);
       if (!k || k.isTimeline) continue;
-      // Don't double-list the chosen scene location itself as a participant
       if (resolvedPlace?.tempId && d.tempId === resolvedPlace.tempId) continue;
       if (resolvedPlace?.entryId && d.existingEntryId === resolvedPlace.entryId) continue;
       eventArgs.push(formatReference(k.sigil, d.name.trim()));
@@ -216,12 +243,13 @@ export function buildEnhancedBatchFormulas(params: {
     );
   }
 
-  // 3. Shared Context Relation applied to compatible drafts
+  // 3. Shared Context Relation applied to compatible drafts (link or unlink)
   if (scene?.sharedLinkRelationId && scene.sharedLinkTargetRef) {
     const rel = relsById.get(scene.sharedLinkRelationId);
     const target = resolveRefToken(scene.sharedLinkTargetRef);
     if (rel && target) {
       const phrase = rel.phrases[0] || rel.name;
+      const isUnlink = scene.sharedLinkMode === 'unlink';
       for (const d of drafts) {
         if (!d.name.trim()) continue;
         if (`tmp:${d.tempId}` === scene.sharedLinkTargetRef) continue;
@@ -235,26 +263,58 @@ export function buildEnhancedBatchFormulas(params: {
         const k = kindsById.get(d.kindId);
         if (!k) continue;
         const srcToken = formatReference(k.sigil, d.name.trim());
-        const parts = [`${srcToken} ${phrase} ${target.token}`];
-        if (scene.sharedLinkRole?.trim()) {
-          parts.push(`as ${quoteString(scene.sharedLinkRole.trim())}`);
+        if (isUnlink) {
+          pushLine(
+            `UNLINK(${srcToken}, ${quoteString(rel.name)}, ${target.token})`,
+            `End ${d.name.trim()} ${phrase} ${target.displayName}`,
+            false,
+          );
+        } else {
+          const parts = [`${srcToken} ${phrase} ${target.token}`];
+          if (scene.sharedLinkRole?.trim()) {
+            parts.push(`as ${quoteString(scene.sharedLinkRole.trim())}`);
+          }
+          if (scene.sharedLinkNote?.trim()) {
+            parts.push(`note: ${quoteString(scene.sharedLinkNote.trim())}`);
+          }
+          pushLine(
+            parts.join(' '),
+            `${d.name.trim()} ${phrase} ${target.displayName}${scene.sharedLinkRole?.trim() ? ` (${scene.sharedLinkRole.trim()})` : ''}`,
+            Boolean(d.suspected),
+          );
         }
-        pushLine(
-          parts.join(' '),
-          `${d.name.trim()} ${phrase} ${target.displayName}${scene.sharedLinkRole?.trim() ? ` (${scene.sharedLinkRole.trim()})` : ''}`,
-          Boolean(d.suspected),
-        );
       }
     }
   }
 
-  // 4. Explicit Inter-Entry Connections
+  // 3b. Shared Note applied to every named entry in batch
+  const trimmedSharedNote = (scene?.sharedNote ?? '').trim();
+  if (trimmedSharedNote) {
+    for (const d of drafts) {
+      const name = d.name.trim();
+      if (!name) continue;
+      const k = kindsById.get(d.kindId);
+      if (!k) continue;
+      const ref = formatReference(k.sigil, name);
+      pushLine(`NOTE(${ref}, ${quoteString(trimmedSharedNote)})`, `Note on ${name}`, false);
+    }
+  }
+
+  // 4. Explicit Inter-Entry Connections (link or unlink)
   for (const lk of links) {
     const rel = relsById.get(lk.relationTypeId);
     const from = resolveRefToken(lk.fromRef);
     const to = resolveRefToken(lk.toRef);
     if (!rel || !from || !to || from.token === to.token) continue;
     const phrase = rel.phrases[0] || rel.name;
+    if (lk.mode === 'unlink') {
+      pushLine(
+        `UNLINK(${from.token}, ${quoteString(rel.name)}, ${to.token})`,
+        `End ${from.displayName} ${phrase} ${to.displayName}`,
+        false,
+      );
+      continue;
+    }
     const parts = [`${from.token} ${phrase} ${to.token}`];
     if (lk.role.trim()) parts.push(`as ${quoteString(lk.role.trim())}`);
     if (lk.note?.trim()) parts.push(`note: ${quoteString(lk.note.trim())}`);
@@ -263,6 +323,23 @@ export function buildEnhancedBatchFormulas(params: {
       `${from.displayName} ${phrase} ${to.displayName}${lk.role.trim() ? ` (${lk.role.trim()})` : ''}`,
       Boolean(lk.suspected),
     );
+  }
+
+  // 5. Renames on existing entries emitted LAST so all preceding fields/links resolve by current name cleanly
+  for (const d of drafts) {
+    if (!d.isExisting) continue;
+    const oldName = d.name.trim();
+    const nextName = (d.renameTo ?? '').trim();
+    if (!oldName || !nextName || normalizeName(oldName) === normalizeName(nextName)) continue;
+    const kind = kindsById.get(d.kindId);
+    if (!kind) continue;
+    const ref = formatReference(kind.sigil, oldName);
+    const sus = Boolean(d.suspected);
+    pushLine(`RENAME(${ref}, ${quoteString(nextName)})`, `Rename ${oldName} → ${nextName}`, sus);
+    if (d.renameKeepAlias !== false) {
+      const nextRef = formatReference(kind.sigil, nextName);
+      pushLine(`ALIAS(${nextRef}, ${quoteString(oldName)})`, `Keep "${oldName}" as alias`, false);
+    }
   }
 
   return { items: out, missingEventTitle };
