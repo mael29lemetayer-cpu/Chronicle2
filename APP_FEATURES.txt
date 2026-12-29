@@ -200,11 +200,13 @@ SECTION 3: CAPTURE SUITE (TAP, FULL-PROFILE BATCH, TEXT & PRESETS)
 [F-013] Floating Quick-Capture Overlay & Android Companion Bridge     [ACTIVE]
   Intent:
     Keep an unobtrusive draggable edge tab/pill/orb available on top of reading
-    views (and standalone Android overlay mode) to log facts, quick notes, or
-    peek entries without losing reading flow.
+    views (and standalone Android overlay mode) to log facts, quick notes, peek
+    entries, and create or update any Kind or Relation via compact Kinds /
+    Relations quick menus opening portaled Mini-Studio modals above the overlay
+    without losing reading flow.
   UI / Code:
-    src/components/FloatingArrowOverlay.tsx, src/engine/androidBridge.ts,
-    src/utils/floatingMenuPosition.ts
+    src/components/FloatingArrowOverlay.tsx, src/components/MiniStudioModals.tsx,
+    src/engine/androidBridge.ts, src/utils/floatingMenuPosition.ts
 
 ================================================================================
 SECTION 4: LIBRARY, FILTERING, BULK ACTIONS & CSV STUDIO
@@ -214,10 +216,12 @@ SECTION 4: LIBRARY, FILTERING, BULK ACTIONS & CSV STUDIO
   Intent:
     Browse, filter, sort, and organize every Kind of entry (Characters,
     Organizations, Places, Items, Concepts, etc.) with customizable saved views,
-    Kind quick-presets, cross-story entry import, and standardized filter bar.
+    Kind quick-presets, 1-tap `Edit <Kind>` Mini-Studio trigger on single-Kind
+    tabs, cross-story entry import, and standardized filter bar.
   UI / Code:
     src/components/LibraryView.tsx, src/components/StandardFilterBar.tsx,
-    src/utils/librarySearch.ts, src/utils/pageMemory.ts
+    src/components/MiniStudioModals.tsx, src/utils/librarySearch.ts,
+    src/utils/pageMemory.ts
 
 [F-015] Library Bulk Selection Bar                                    [ACTIVE]
   Intent:
@@ -260,14 +264,16 @@ SECTION 5: ENTRY SHEETS, ORGANIZATION HIERARCHY & COMPARISON
   Intent:
     Rich dossier for any entry showing portrait evolution, identity/rename
     history, multi-stint affiliations, Kind fields, relations, notes, quotes,
-    chapter appearances, inline editing, entry merge, kind migration, and a
-    per-story persisted 1-tap Reverse Chronology toggle (`Oldest first` /
-    `Newest first`) that flips Events, Quotes, Notes, Field History, Stint /
-    Affiliation history, Portraits, and the embedded History Log.
+    chapter appearances, inline editing, 1-tap `Edit kind` header shortcut,
+    entry merge, kind migration, and a per-story persisted 1-tap Reverse
+    Chronology toggle (`Oldest first` / `Newest first`) that flips Events,
+    Quotes, Notes, Field History, Stint / Affiliation history, Portraits, and
+    the embedded History Log.
   UI / Code:
     src/components/EntrySheetView.tsx, src/components/EntrySheetInlineEditors.tsx,
-    src/components/LogStreamList.tsx, src/utils/entrySheetFilters.ts,
-    src/utils/entryMatchHelpers.ts, src/utils/pageMemory.ts
+    src/components/MiniStudioModals.tsx, src/components/LogStreamList.tsx,
+    src/utils/entrySheetFilters.ts, src/utils/entryMatchHelpers.ts,
+    src/utils/pageMemory.ts
 
 [F-019] Organization Role Hierarchy Ladder & Inline Hierarchy Mindmap [ACTIVE]
   Intent:
@@ -387,11 +393,15 @@ SECTION 8: VISUAL EXPLORATION (MINDMAP, ATLAS, GALLERY, TIMELINE, FOLIO)
 
 [F-026] Atlas Interactive Maps & Character Journeys                   [ACTIVE]
   Intent:
-    Upload custom world/region maps, place pins/regions linked to entries, and
-    visualize spoiler-safe character/party travel routes over chapters.
+    Upload custom world/region maps, place pins/regions linked to entries,
+    visualize spoiler-safe character/party travel routes over chapters, and
+    quickly cycle map overlays with a compact one-tap layer button (All ->
+    Territories -> Locations -> None -> All) in both normal and fullscreen
+    views (persisted per story and synced with the Filters control).
   UI / Code:
     src/components/AtlasMapView.tsx, src/components/AtlasDisplayPopover.tsx,
-    src/utils/atlasJourney.ts, src/utils/mapGeometry.ts
+    src/utils/atlasLayerCycle.ts, src/utils/atlasLayerCycle.test.ts,
+    src/utils/atlasJourney.ts, src/utils/mapGeometry.ts, src/utils/pageMemory.ts
 
 [F-027] Visual Gallery & Missing-Portraits Radar                      [ACTIVE]
   Intent:
@@ -465,11 +475,29 @@ SECTION 9: CONSOLE, AUDIT, BATCH EXTRACT & ORGANIC WORKFLOW
 
 [F-031] Organic Schema & Suggestion System                            [ACTIVE]
   Intent:
-    Allow creating Kinds, Fields, Relations, and Capture Layouts organically
-    while capturing—never forcing rigid upfront schema design.
+    Allow creating, updating, duplicating, merging, archiving, and deleting
+    Kinds, Fields/Ladders/Cross-Kind Links, Relations, and Capture Layouts
+    organically while reading (from Floating Overlay Kinds/Relations menus,
+    Capture Selected Subject / New Entry / Quick Connect / Batch Capture,
+    Library Kind tabs, Entry Sheet headers, or organic suggestions)—never
+    forcing rigid upfront schema design while preserving full depth:
+    - Inline `+ Option` / `+ Rung` directly on choice and ordered-ladder pickers
+      (with placement at start, end, or after any rung) across Capture & Batch.
+    - Inline `+ Add field to <Kind>` directly inside `KindFieldsEditor`.
+    - In-place Field Type Conversion (`Text` / `Number` / `Choices` / `Ordered
+      Ladder` / `Cross-Kind Link` / `List` / `Date`) that auto-collects
+      previously logged chapter values when upgrading into Choices or Ladders.
+    - In-place `Duplicate Kind`, safe `Delete Kind` (with usage count + reassign
+      or 30-day Bin), `Merge into…` for duplicate Relations (preserving phrases
+      and widening kind bounds), and `Archive` / `Delete` Relation right inside
+      Mini-Studio modals.
   UI / Code:
     src/utils/organicResolver.ts, src/components/OrganicSuggestionCard.tsx,
-    src/components/MiniStudioModals.tsx
+    src/components/MiniStudioModals.tsx, src/components/KindFieldsEditor.tsx,
+    src/components/CaptureSurface.tsx, src/components/BatchEntryProfilePanel.tsx,
+    src/components/FloatingArrowOverlay.tsx, src/components/LibraryView.tsx,
+    src/components/EntrySheetView.tsx, src/utils/schemaFieldHelpers.ts,
+    src/utils/schemaFieldHelpers.test.ts
 
 ================================================================================
 SECTION 10: STORY STUDIO (5-HUB SETTINGS), APPEARANCE & SYNC
@@ -479,15 +507,29 @@ SECTION 10: STORY STUDIO (5-HUB SETTINGS), APPEARANCE & SYNC
   Intent:
     Consolidate all story configuration, Kind/Field/Relation designers, Capture
     layout & presets, interface/motion/overlay preferences, and import/export/
-    backup tools into 5 non-overlapping hubs with studio-wide search.
+    backup tools into 5 non-overlapping hubs with studio-wide search. In Schema,
+    Kinds support `Duplicate` and safe `Delete` (with reassignment or 30-day
+    Bin); Fields, Ladders & Cross-Kind References support 1-click type creation
+    (Text, Number, Choices, Ordered Ladder, Cross-Kind Link, List, Date),
+    in-place type conversion (auto-collecting previously logged values),
+    Duplicate, active-aware reordering, clean hiding of archived fields into a
+    collapsible "Archived fields (N)" tray, and permanent Deletion with
+    automatic cleanup of status/summary/subtitle/capture/peek references;
+    Relations support `Merge into target` (preserving phrases & widening kind
+    bounds), reversible Archiving (in a collapsible "Archived relations (N)"
+    tray with Restore & Delete), and permanent Deletion with optional link
+    reassignment.
   UI / Code:
     src/components/SettingsDesignersView.tsx, src/components/KindFieldsEditor.tsx,
     src/components/KindCaptureLayoutEditor.tsx, src/components/ShortcutRolesEditor.tsx,
     src/components/StudioPresetsTab.tsx, src/components/StudioAccordionSection.tsx,
-    src/components/StudioMediaAndAtlasSections.tsx, src/utils/studioSearch.ts
+    src/components/StudioMediaAndAtlasSections.tsx, src/utils/studioSearch.ts,
+    src/utils/schemaFieldHelpers.ts, src/utils/schemaFieldHelpers.test.ts
   Guardrails:
     - Keep settings cleanly organized in the 5 hubs; do NOT reintroduce scattered
       or duplicate settings controls across unrelated tabs.
+    - Keep archived fields and archived relations collapsed out of the active
+      lists, and preserve both reversible Archiving and permanent Deletion.
 
 [F-033] Appearance Drawer, Palettes, Themes & Motion Controls         [ACTIVE]
   Intent:

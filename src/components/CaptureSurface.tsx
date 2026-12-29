@@ -268,8 +268,16 @@ export function CaptureSurface({
 }: CaptureSurfaceProps) {
   const defaultKindId = kinds.find((k) => !k.isTimeline)?.id ?? kinds[0]?.id ?? '';
 
-  const [miniKindModal, setMiniKindModal] = useState<{ sigil: string } | null>(null);
-  const [miniRelModal, setMiniRelModal] = useState<{ name: string } | null>(null);
+  const [miniKindModal, setMiniKindModal] = useState<{
+    sigil: string;
+    initialKind?: Kind | null;
+    selectForNewEntry?: boolean;
+  } | null>(null);
+  const [miniRelModal, setMiniRelModal] = useState<{
+    name: string;
+    initialRelation?: RelationType | null;
+    selectForQuickConnect?: boolean;
+  } | null>(null);
   const [addPhraseRelId, setAddPhraseRelId] = useState('');
 
   const [mode, setMode] = useState<'tap' | 'batch' | 'text'>(
@@ -314,6 +322,9 @@ export function CaptureSurface({
   const [multiFieldValues, setMultiFieldValues] = useState<Record<string, string>>({});
   const [multiFieldRefs, setMultiFieldRefs] = useState<Record<string, string>>({});
   const [actionChoiceQuery, setActionChoiceQuery] = useState('');
+  const [actionAddingChoice, setActionAddingChoice] = useState(false);
+  const [actionNewChoiceVal, setActionNewChoiceVal] = useState('');
+  const [actionNewChoicePos, setActionNewChoicePos] = useState<string>('end');
   const [tapActionQuery, setTapActionQuery] = useState('');
   const [tapShowAllActions, setTapShowAllActions] = useState(false);
   const [activeLinksOpen, setActiveLinksOpen] = useState(false);
@@ -331,6 +342,9 @@ export function CaptureSurface({
 
   useEffect(() => {
     setActionChoiceQuery('');
+    setActionAddingChoice(false);
+    setActionNewChoiceVal('');
+    setActionNewChoicePos('end');
     setEventParticipantQuery('');
   }, [activeAction]);
 
@@ -2400,6 +2414,20 @@ export function CaptureSurface({
                   </div>
                 )}
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {organicActions && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMiniKindModal({ sigil: '', initialKind: subjectKind })
+                      }
+                      title={`Edit ${subjectKind.name} kind (fields, ladders, cross-kind links)`}
+                      aria-label={`Edit ${subjectKind.name} kind`}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap cursor-pointer transition-colors"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      <span className="hidden sm:inline">Edit kind</span>
+                    </button>
+                  )}
                   {subjectKind.fields.some((f) => !f.archived) && (
                     <button
                       type="button"
@@ -2564,34 +2592,66 @@ export function CaptureSurface({
                   </div>
                 </div>
 
-                {/* Searchable Kind Selector (list with search bar, matching Batch) */}
-                <div className="max-w-xs">
-                  <SearchableOptionSelect
-                    value={newEntryKindId}
-                    onChange={(nextKindId) => {
-                      if (!nextKindId) return;
-                      setNewEntryKindId(nextKindId);
-                      setNewEntryFields({});
-                      setNewEntryFieldRefs({});
-                      setNewEntryConns([]);
-                    }}
-                    placeholder="Choose kind..."
-                    searchPlaceholder="Search kinds..."
-                    ariaLabel="New entry kind"
-                    options={kinds.map((k) => ({
-                      value: k.id,
-                      label: k.name,
-                      sublabel: k.isTimeline
-                        ? 'Timeline event'
-                        : k.isLocation
-                          ? 'Place / Setting'
-                          : k.isGroup
-                            ? 'Group'
-                            : k.plural,
-                      sigil: k.sigil,
-                      color: k.color,
-                    }))}
-                  />
+                {/* Searchable Kind Selector + 1-tap + Kind trigger */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex-1 min-w-[180px] max-w-xs">
+                    <SearchableOptionSelect
+                      value={newEntryKindId}
+                      onChange={(nextKindId) => {
+                        if (!nextKindId) return;
+                        setNewEntryKindId(nextKindId);
+                        setNewEntryFields({});
+                        setNewEntryFieldRefs({});
+                        setNewEntryConns([]);
+                      }}
+                      placeholder="Choose kind..."
+                      searchPlaceholder="Search kinds..."
+                      ariaLabel="New entry kind"
+                      options={kinds.map((k) => ({
+                        value: k.id,
+                        label: k.name,
+                        sublabel: k.isTimeline
+                          ? 'Timeline event'
+                          : k.isLocation
+                            ? 'Place / Setting'
+                            : k.isGroup
+                              ? 'Group'
+                              : k.plural,
+                        sigil: k.sigil,
+                        color: k.color,
+                      }))}
+                    />
+                  </div>
+                  {organicActions && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMiniKindModal({
+                            sigil: '',
+                            initialKind: newEntryKind,
+                            selectForNewEntry: true,
+                          })
+                        }
+                        title={`Edit ${newEntryKind.name} kind (fields, ladders, cross-kind links)`}
+                        aria-label={`Edit ${newEntryKind.name} kind`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMiniKindModal({ sigil: '', selectForNewEntry: true })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        New Kind
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Core identity */}
@@ -2635,7 +2695,7 @@ export function CaptureSurface({
                 />
 
                 {/* Adapted Kind-Specific Fields */}
-                {newEntryKind.fields.some((f) => !f.archived) && (
+                {(newEntryKind.fields.some((f) => !f.archived) || Boolean(organicActions)) && (
                   <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)]/70 p-2.5">
                     <div className="text-[11px] font-semibold text-[var(--muted)] mb-2">
                       {newEntryKind.name} fields
@@ -2652,6 +2712,23 @@ export function CaptureSurface({
                       }
                       onChangeEntryRef={(fid, tok) =>
                         setNewEntryFieldRefs((prev) => ({ ...prev, [fid]: tok }))
+                      }
+                      onAddFieldOption={
+                        organicActions
+                          ? (fieldId, option) =>
+                              organicActions.addOptionToFieldInline(
+                                newEntryKind.id,
+                                fieldId,
+                                option,
+                              )
+                          : undefined
+                      }
+                      onAddField={
+                        organicActions
+                          ? (input) => {
+                              organicActions.addFieldToKindInline(newEntryKind.id, input);
+                            }
+                          : undefined
                       }
                     />
                   </div>
@@ -2943,16 +3020,36 @@ export function CaptureSurface({
                   <div className="flex flex-col gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5 md:min-w-[190px]">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-[var(--muted)]">Relation</span>
-                      {onCreateRelationInline && (
-                        <button
-                          type="button"
-                          onClick={() => setQcAddingRel((v) => !v)}
-                          className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--accent)] hover:underline"
-                        >
-                          <Plus className="h-3 w-3" />
-                          {qcAddingRel ? 'Cancel' : 'New'}
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {organicActions && qcEffectiveRel && !qcAddingRel && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMiniRelModal({
+                                name: '',
+                                initialRelation: qcEffectiveRel,
+                                selectForQuickConnect: true,
+                              })
+                            }
+                            title={`Edit "${qcEffectiveRel.name}" relation`}
+                            aria-label={`Edit ${qcEffectiveRel.name} relation`}
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--muted)] hover:text-[var(--accent)] cursor-pointer"
+                          >
+                            <Pencil className="h-2.5 w-2.5" />
+                            Edit
+                          </button>
+                        )}
+                        {onCreateRelationInline && (
+                          <button
+                            type="button"
+                            onClick={() => setQcAddingRel((v) => !v)}
+                            className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                          >
+                            <Plus className="h-3 w-3" />
+                            {qcAddingRel ? 'Cancel' : 'New'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {!qcAddingRel ? (
                       <SearchableOptionSelect
@@ -3000,24 +3097,42 @@ export function CaptureSurface({
                             className="h-5 w-7 cursor-pointer rounded border border-[var(--border)] bg-transparent"
                           />
                         </div>
-                        <button
-                          type="button"
-                          disabled={!qcNewRelName.trim() || !onCreateRelationInline}
-                          onClick={() => {
-                            if (!onCreateRelationInline || !qcNewRelName.trim()) return;
-                            const created = onCreateRelationInline({
-                              name: qcNewRelName.trim(),
-                              directed: qcNewRelDirected,
-                              color: qcNewRelColor,
-                            });
-                            setQcRelId(created.id);
-                            setQcNewRelName('');
-                            setQcAddingRel(false);
-                          }}
-                          className="rounded bg-[var(--accent)] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-40"
-                        >
-                          Create relation
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!qcNewRelName.trim() || !onCreateRelationInline}
+                            onClick={() => {
+                              if (!onCreateRelationInline || !qcNewRelName.trim()) return;
+                              const created = onCreateRelationInline({
+                                name: qcNewRelName.trim(),
+                                directed: qcNewRelDirected,
+                                color: qcNewRelColor,
+                              });
+                              setQcRelId(created.id);
+                              setQcNewRelName('');
+                              setQcAddingRel(false);
+                            }}
+                            className="flex-1 rounded bg-[var(--accent)] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            Quick create
+                          </button>
+                          {organicActions && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMiniRelModal({
+                                  name: qcNewRelName.trim(),
+                                  selectForQuickConnect: true,
+                                });
+                                setQcAddingRel(false);
+                              }}
+                              title="Open full Mini-Studio editor (roles, allowed kinds, presets, Atlas)"
+                              className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              Full…
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
                     {qcEffectiveRel && (
@@ -3937,31 +4052,70 @@ export function CaptureSurface({
                     onChangeEntryRef={(fid, tok) =>
                       setMultiFieldRefs((prev) => ({ ...prev, [fid]: tok }))
                     }
+                    onAddFieldOption={
+                      organicActions
+                        ? (fieldId, option) =>
+                            organicActions.addOptionToFieldInline(subjectKind.id, fieldId, option)
+                        : undefined
+                    }
+                    onAddField={
+                      organicActions
+                        ? (input) => {
+                            organicActions.addFieldToKindInline(subjectKind.id, input);
+                          }
+                        : undefined
+                    }
                   />
                 </>
               )}
 
-              {activeAction.type === 'field' && (
+              {activeAction.type === 'field' && (() => {
+                const liveActionField =
+                  subjectKind?.fields.find((f) => f.id === activeAction.field.id) ??
+                  activeAction.field;
+
+                const handleAddSingleFieldOption = () => {
+                  if (!organicActions || !subjectKind || !actionNewChoiceVal.trim()) return;
+                  const position: 'start' | 'end' | { afterValue: string } =
+                    actionNewChoicePos === 'start'
+                      ? 'start'
+                      : actionNewChoicePos === 'end'
+                        ? 'end'
+                        : { afterValue: actionNewChoicePos };
+                  const res = organicActions.addOptionToFieldInline(
+                    subjectKind.id,
+                    liveActionField.id,
+                    { value: actionNewChoiceVal, position },
+                  );
+                  if (res.normalizedValue) {
+                    setActionValue(res.normalizedValue);
+                  }
+                  setActionNewChoiceVal('');
+                  setActionNewChoicePos('end');
+                  setActionAddingChoice(false);
+                };
+
+                return (
                 <>
                   <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[var(--text)]">
                     <span>
-                      {activeAction.field.type === 'list' ? 'Add to' : 'Set'}{' '}
-                      {activeAction.field.label}
+                      {liveActionField.type === 'list' ? 'Add to' : 'Set'}{' '}
+                      {liveActionField.label}
                     </span>
-                    {activeAction.field.type === 'entry' && activeAction.field.entryKindId && (
+                    {liveActionField.type === 'entry' && liveActionField.entryKindId && (
                       <span className="font-normal text-[11px] text-[var(--muted)]">
-                        {kindsById.get(activeAction.field.entryKindId)?.plural ?? 'Entries'}
+                        {kindsById.get(liveActionField.entryKindId)?.plural ?? 'Entries'}
                       </span>
                     )}
                   </div>
-                  {activeAction.field.type === 'entry' ? (
+                  {liveActionField.type === 'entry' ? (
                     (() => {
                       const entryCandidates = visibleSnapshots
                         .filter((snap) => {
                           if (snap.entry.id === subjectEntry?.id) return false;
                           if (
-                            activeAction.field.entryKindId &&
-                            snap.entry.kindId !== activeAction.field.entryKindId
+                            liveActionField.entryKindId &&
+                            snap.entry.kindId !== liveActionField.entryKindId
                           ) {
                             return false;
                           }
@@ -3986,8 +4140,8 @@ export function CaptureSurface({
                               setActionSelectedTargetId(null);
                             }}
                             placeholder={`Search or type new ${
-                              activeAction.field.entryKindId
-                                ? kindsById.get(activeAction.field.entryKindId)?.name.toLowerCase() ??
+                              liveActionField.entryKindId
+                                ? kindsById.get(liveActionField.entryKindId)?.name.toLowerCase() ??
                                   'entry'
                                 : 'entry'
                             }...`}
@@ -4028,7 +4182,7 @@ export function CaptureSurface({
                                 Will create new{' '}
                                 <strong>
                                   {kindsById.get(
-                                    activeAction.field.entryKindId ?? actionNewTargetKindId,
+                                    liveActionField.entryKindId ?? actionNewTargetKindId,
                                   )?.name ?? 'Entry'}
                                 </strong>{' '}
                                 "{actionTargetQuery.trim()}" and link it
@@ -4038,23 +4192,22 @@ export function CaptureSurface({
                         </div>
                       );
                     })()
-                  ) : activeAction.field.type === 'choice' &&
-                    activeAction.field.choices.length > 0 ? (
+                  ) : liveActionField.type === 'choice' ? (
                     <div className="flex flex-col gap-1.5">
-                      {activeAction.field.choices.length > 8 && (
+                      {liveActionField.choices.length > 8 && (
                         <div className="relative">
                           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                           <input
                             type="text"
                             value={actionChoiceQuery}
                             onChange={(e) => setActionChoiceQuery(e.target.value)}
-                            placeholder={`Search ${activeAction.field.label.toLowerCase()}...`}
+                            placeholder={`Search ${liveActionField.label.toLowerCase()}...`}
                             className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] py-1 pl-8 pr-2.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
                           />
                         </div>
                       )}
                       <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
-                        {activeAction.field.choices
+                        {liveActionField.choices
                           .filter((c) => {
                             const q = normalizeName(actionChoiceQuery);
                             if (!q) return true;
@@ -4068,7 +4221,7 @@ export function CaptureSurface({
                               key={c.value}
                               type="button"
                               onClick={() => setActionValue(c.value)}
-                              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                                 actionValue === c.value
                                   ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
                                   : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)]'
@@ -4077,11 +4230,84 @@ export function CaptureSurface({
                               {c.label ? `${c.value} (${c.label})` : c.value}
                             </button>
                           ))}
+                        {organicActions && subjectKind && !actionAddingChoice && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionAddingChoice(true);
+                              setActionNewChoiceVal(actionChoiceQuery.trim());
+                              setActionNewChoicePos('end');
+                            }}
+                            aria-label={`Add ${liveActionField.ordered ? 'rung' : 'option'} to ${liveActionField.label}`}
+                            className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                          >
+                            <Plus className="h-3 w-3" />
+                            {liveActionField.ordered ? 'Add rung' : 'Add option'}
+                          </button>
+                        )}
                       </div>
+                      {actionAddingChoice && organicActions && subjectKind && (
+                        <div className="rounded-lg border border-[var(--accent)]/40 bg-[var(--surface-2)] p-2 flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={actionNewChoiceVal}
+                            onChange={(e) => setActionNewChoiceVal(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleAddSingleFieldOption();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setActionAddingChoice(false);
+                              }
+                            }}
+                            placeholder={
+                              liveActionField.ordered
+                                ? 'New ladder rung (e.g. Seq 0 or Seq 0:Fool)...'
+                                : `New ${liveActionField.label.toLowerCase()} option...`
+                            }
+                            aria-label={`New option for ${liveActionField.label}`}
+                            className="flex-1 min-w-[140px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                          {liveActionField.ordered && liveActionField.choices.length > 0 && (
+                            <select
+                              aria-label={`Placement for new ${liveActionField.label} rung`}
+                              value={actionNewChoicePos}
+                              onChange={(e) => setActionNewChoicePos(e.target.value)}
+                              className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text)]"
+                            >
+                              <option value="end">At end</option>
+                              <option value="start">At start</option>
+                              {liveActionField.choices.map((c) => (
+                                <option key={c.value} value={c.value}>
+                                  After {c.value}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            disabled={!actionNewChoiceVal.trim()}
+                            onClick={handleAddSingleFieldOption}
+                            className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            Add
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActionAddingChoice(false)}
+                            aria-label="Cancel adding option"
+                            className="rounded-md p-1 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <input
-                      type={activeAction.field.type === 'number' ? 'number' : 'text'}
+                      type={liveActionField.type === 'number' ? 'number' : 'text'}
                       value={actionValue}
                       onChange={(e) => setActionValue(e.target.value)}
                       onKeyDown={(e) => {
@@ -4089,15 +4315,16 @@ export function CaptureSurface({
                       }}
                       autoFocus
                       placeholder={
-                        activeAction.field.type === 'list'
-                          ? `Add ${activeAction.field.label.toLowerCase()} (comma-separated for multiple)...`
-                          : `Enter ${activeAction.field.label.toLowerCase()}...`
+                        liveActionField.type === 'list'
+                          ? `Add ${liveActionField.label.toLowerCase()} (comma-separated for multiple)...`
+                          : `Enter ${liveActionField.label.toLowerCase()}...`
                       }
                       className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
                     />
                   )}
                 </>
-              )}
+                );
+              })()}
 
               {activeAction.type === 'relation' &&
                 (() => {
@@ -5553,6 +5780,7 @@ export function CaptureSurface({
                         existingSnapshot={existingSnap}
                         existingActiveLinks={existingActiveLinks}
                         pendingPortrait={pendingPortrait}
+                        organicActions={organicActions}
                         onUpdateDraft={(updater) => updateBatchDraft(draft.tempId, updater)}
                         onAddRowLink={(initial) => addBatchLinkRow(initial)}
                         onUpdateLink={(linkId, updater) =>
@@ -5997,14 +6225,31 @@ export function CaptureSurface({
       </div>
       {miniKindModal && organicActions && (
         <MiniKindEditorModal
+          key={miniKindModal.initialKind?.id ?? `new-${miniKindModal.sigil}`}
           open={true}
           onClose={() => setMiniKindModal(null)}
           storyId={story.id}
           existingKinds={kinds}
           userKindPresets={organicActions.userKindPresets}
+          initialKind={miniKindModal.initialKind ?? null}
           initialSigil={miniKindModal.sigil}
-          onSave={(newKind) => {
-            organicActions.saveKindInline(newKind);
+          organicActions={organicActions}
+          onAfterDuplicate={(copy) => {
+            if (miniKindModal.selectForNewEntry) {
+              setNewEntryKindId(copy.id);
+              setNewEntryFields({});
+              setNewEntryFieldRefs({});
+              setNewEntryConns([]);
+            }
+          }}
+          onSave={(savedKind) => {
+            organicActions.saveKindInline(savedKind);
+            if (miniKindModal.selectForNewEntry && !miniKindModal.initialKind) {
+              setNewEntryKindId(savedKind.id);
+              setNewEntryFields({});
+              setNewEntryFieldRefs({});
+              setNewEntryConns([]);
+            }
             setMiniKindModal(null);
           }}
         />
@@ -6012,16 +6257,29 @@ export function CaptureSurface({
 
       {miniRelModal && organicActions && (
         <MiniRelationEditorModal
+          key={miniRelModal.initialRelation?.id ?? `new-${miniRelModal.name}`}
           open={true}
           onClose={() => setMiniRelModal(null)}
           story={story}
           kinds={kinds}
           existingRelations={relationTypes}
           userRelationPresets={organicActions.userRelationPresets}
+          initialRelation={miniRelModal.initialRelation ?? null}
           initialName={miniRelModal.name}
-          submitLabel="Create Relation"
+          submitLabel={miniRelModal.initialRelation ? 'Save Relation' : 'Create Relation'}
+          organicActions={organicActions}
+          onAfterMerge={(_srcId, targetId) => {
+            if (miniRelModal.selectForQuickConnect) {
+              setQcRelId(targetId);
+            }
+          }}
+          onAfterDelete={(deletedId) => {
+            if (miniRelModal.selectForQuickConnect && qcRelId === deletedId) {
+              setQcRelId('');
+            }
+          }}
           onSave={(rel: RelationType, opts: MiniRelationSaveOptions) => {
-            organicActions.saveRelationAndMaybeLink({
+            const saved = organicActions.saveRelationAndMaybeLink({
               relation: rel,
               isNew: opts.isNew,
               bindRole: opts.bindRole,
@@ -6029,6 +6287,11 @@ export function CaptureSurface({
               saveAsPreset: opts.saveAsPreset,
               presetIntent: opts.presetIntent,
             });
+            if (miniRelModal.selectForQuickConnect) {
+              setQcRelId(saved.id);
+              setQcNewRelName('');
+              setQcRole('');
+            }
             setMiniRelModal(null);
           }}
         />

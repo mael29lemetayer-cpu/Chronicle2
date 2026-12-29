@@ -1,11 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
   FileText,
+  Link2,
   Minimize2,
   MoreHorizontal,
+  Pencil,
+  Plus,
   Search,
   Sparkles,
   Wand2,
@@ -32,6 +36,11 @@ import { getEntrySnapshot, getVisibleEntrySnapshots } from '../engine/storyIndex
 import { sanitizeOverlayHexColor } from '../engine/androidBridge';
 import { CaptureSurface } from './CaptureSurface';
 import { EntryAvatar } from './KindIcon';
+import {
+  MiniKindEditorModal,
+  MiniRelationEditorModal,
+  type MiniRelationSaveOptions,
+} from './MiniStudioModals';
 import { SearchableOptionSelect } from './SearchablePickers';
 
 export const FLOATING_ARROW_SHAPES: Array<{
@@ -307,6 +316,12 @@ export function FloatingArrowOverlay({
   const [searchQuery, setSearchQuery] = useState('');
   const [peekEntryId, setPeekEntryId] = useState<string | null>(null);
   const [showOverflow, setShowOverflow] = useState(false);
+  const [schemaMenu, setSchemaMenu] = useState<'kinds' | 'relations' | null>(null);
+  const [schemaMenuQuery, setSchemaMenuQuery] = useState('');
+  const [overlayMiniKind, setOverlayMiniKind] = useState<{ kind: Kind | null } | null>(null);
+  const [overlayMiniRel, setOverlayMiniRel] = useState<{ relation: RelationType | null } | null>(
+    null,
+  );
 
   // Dismiss expanded overlay drawer with Escape unless a modal dialog sits above it
   useEffect(() => {
@@ -314,6 +329,11 @@ export function FloatingArrowOverlay({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (schemaMenu) {
+        setSchemaMenu(null);
+        setSchemaMenuQuery('');
+        return;
+      }
       if (peekEntryId) {
         setPeekEntryId(null);
         return;
@@ -330,7 +350,7 @@ export function FloatingArrowOverlay({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [expanded, standaloneWindow, peekEntryId, showSearch, showOverflow]);
+  }, [expanded, standaloneWindow, schemaMenu, peekEntryId, showSearch, showOverflow]);
 
   // Dragging state for edge arrow
   const draggingRef = useRef(false);
@@ -531,7 +551,36 @@ export function FloatingArrowOverlay({
           </button>
 
           {showOverflow && (
-            <div className="absolute right-0 top-full z-20 mt-1 w-48 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-xl text-xs">
+            <div className="absolute right-0 top-full z-20 mt-1 w-52 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-xl text-xs">
+              {organicActions && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowOverflow(false);
+                      setSchemaMenu(null);
+                      setOverlayMiniKind({ kind: null });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    New Kind (Mini-Studio)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowOverflow(false);
+                      setSchemaMenu(null);
+                      setOverlayMiniRel({ relation: null });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer"
+                  >
+                    <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    New Relation (Mini-Studio)
+                  </button>
+                  <div className="my-1 border-t border-[var(--border)]" />
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -646,32 +695,213 @@ export function FloatingArrowOverlay({
         </div>
       )}
 
-      {/* Two Tabs ONLY: Capture and Note (No Dump tab per A6.10) */}
-      <div className="grid grid-cols-2 border-b border-[var(--border)] bg-[var(--surface)] text-xs font-semibold">
-        <button
-          type="button"
-          onClick={() => setTab('capture')}
-          className={`flex items-center justify-center gap-1.5 py-2.5 border-b-2 transition-colors ${
-            tab === 'capture'
-              ? 'border-[var(--accent)] text-[var(--accent)]'
-              : 'border-transparent text-[var(--muted)] hover:text-[var(--text)]'
-          }`}
-        >
-          <Wand2 className="h-3.5 w-3.5" />
-          Capture
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('note')}
-          className={`flex items-center justify-center gap-1.5 py-2.5 border-b-2 transition-colors ${
-            tab === 'note'
-              ? 'border-[var(--accent)] text-[var(--accent)]'
-              : 'border-transparent text-[var(--muted)] hover:text-[var(--text)]'
-          }`}
-        >
-          <FileText className="h-3.5 w-3.5" />
-          Note
-        </button>
+      {/* Two Tabs ONLY: Capture and Note + 1-tap Kinds / Relations create-or-edit menus */}
+      <div className="relative flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold shrink-0">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('capture');
+              setSchemaMenu(null);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              tab === 'capture'
+                ? 'border-[var(--accent)] text-[var(--accent)]'
+                : 'border-transparent text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            <Wand2 className="h-3.5 w-3.5" />
+            Capture
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('note');
+              setSchemaMenu(null);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              tab === 'note'
+                ? 'border-[var(--accent)] text-[var(--accent)]'
+                : 'border-transparent text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" />
+            Note
+          </button>
+        </div>
+
+        {organicActions && (
+          <div className="flex items-center gap-1 py-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSchemaMenu((prev) => (prev === 'kinds' ? null : 'kinds'));
+                setSchemaMenuQuery('');
+              }}
+              aria-expanded={schemaMenu === 'kinds'}
+              aria-label="Create or edit Kinds"
+              title="Create a new Kind or update an existing Kind"
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                schemaMenu === 'kinds'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]'
+              }`}
+            >
+              <span>Kinds</span>
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSchemaMenu((prev) => (prev === 'relations' ? null : 'relations'));
+                setSchemaMenuQuery('');
+              }}
+              aria-expanded={schemaMenu === 'relations'}
+              aria-label="Create or edit Relations"
+              title="Create a new Relation or update an existing Relation"
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                schemaMenu === 'relations'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]'
+              }`}
+            >
+              <span>Relations</span>
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
+          </div>
+        )}
+
+        {/* Anchored Quick Create / Edit Popover for Kinds & Relations */}
+        {schemaMenu && organicActions && (() => {
+          const q = schemaMenuQuery.trim().toLowerCase();
+          const activeRels = relationTypes.filter((r) => !r.archived);
+          const filteredKinds = q
+            ? kinds.filter(
+                (k) =>
+                  k.name.toLowerCase().includes(q) ||
+                  k.sigil.toLowerCase().includes(q),
+              )
+            : kinds;
+          const filteredRels = q
+            ? activeRels.filter(
+                (r) =>
+                  r.name.toLowerCase().includes(q) ||
+                  r.reverseName.toLowerCase().includes(q) ||
+                  r.phrases.some((p) => p.toLowerCase().includes(q)),
+              )
+            : activeRels;
+          const showFilter =
+            schemaMenu === 'kinds' ? kinds.length > 5 : activeRels.length > 5;
+
+          return (
+            <div className="absolute right-2.5 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-xl text-xs font-normal">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = schemaMenu;
+                  setSchemaMenu(null);
+                  setSchemaMenuQuery('');
+                  if (target === 'kinds') {
+                    setOverlayMiniKind({ kind: null });
+                  } else {
+                    setOverlayMiniRel({ relation: null });
+                  }
+                }}
+                aria-label={schemaMenu === 'kinds' ? 'Create new Kind' : 'Create new Relation'}
+                className="flex w-full items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-2 text-left text-xs font-semibold text-white hover:opacity-95 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {schemaMenu === 'kinds' ? 'New Kind' : 'New Relation'}
+              </button>
+
+              {showFilter && (
+                <div className="mt-1.5">
+                  <input
+                    type="text"
+                    value={schemaMenuQuery}
+                    onChange={(e) => setSchemaMenuQuery(e.target.value)}
+                    placeholder={
+                      schemaMenu === 'kinds' ? 'Filter kinds to edit…' : 'Filter relations to edit…'
+                    }
+                    autoFocus
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-xs text-[var(--text)] placeholder:text-[var(--muted)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              )}
+
+              <div className="mt-1.5 px-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--muted)]">
+                {schemaMenu === 'kinds' ? 'Update existing kind' : 'Update existing relation'}
+              </div>
+
+              <div className="mt-1 flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+                {schemaMenu === 'kinds' ? (
+                  filteredKinds.length === 0 ? (
+                    <div className="px-2 py-2 text-[11px] text-[var(--muted)]">No matching kinds.</div>
+                  ) : (
+                    filteredKinds.map((k) => {
+                      const activeFieldCount = k.fields.filter((f) => !f.archived).length;
+                      return (
+                        <button
+                          key={k.id}
+                          type="button"
+                          onClick={() => {
+                            setSchemaMenu(null);
+                            setSchemaMenuQuery('');
+                            setOverlayMiniKind({ kind: k });
+                          }}
+                          className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-2)] cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-4 text-center font-mono text-xs font-bold shrink-0"
+                              style={{ color: k.color }}
+                            >
+                              {k.sigil}
+                            </span>
+                            <span className="truncate font-medium text-[var(--text)]">{k.name}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0 text-[10px] text-[var(--muted)]">
+                            <span>{activeFieldCount}f</span>
+                            <Pencil className="h-3 w-3 opacity-60 group-hover:opacity-100 group-hover:text-[var(--accent)]" />
+                          </div>
+                        </button>
+                      );
+                    })
+                  )
+                ) : filteredRels.length === 0 ? (
+                  <div className="px-2 py-2 text-[11px] text-[var(--muted)]">
+                    No matching relations.
+                  </div>
+                ) : (
+                  filteredRels.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => {
+                        setSchemaMenu(null);
+                        setSchemaMenuQuery('');
+                        setOverlayMiniRel({ relation: r });
+                      }}
+                      className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--surface-2)] cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="h-2 w-2 rounded-full shrink-0"
+                          style={{ backgroundColor: r.color }}
+                        />
+                        <span className="truncate font-medium text-[var(--text)]">{r.name}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 text-[10px] text-[var(--muted)]">
+                        <span>{r.directed ? '→' : '↔'}</span>
+                        <Pencil className="h-3 w-3 opacity-60 group-hover:opacity-100 group-hover:text-[var(--accent)]" />
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Body */}
@@ -724,6 +954,49 @@ export function FloatingArrowOverlay({
           </div>
         )}
       </div>
+
+      {overlayMiniKind && organicActions && (
+        <MiniKindEditorModal
+          key={overlayMiniKind.kind?.id ?? 'new-kind'}
+          open={true}
+          onClose={() => setOverlayMiniKind(null)}
+          storyId={activeStory.id}
+          existingKinds={kinds}
+          userKindPresets={organicActions.userKindPresets}
+          initialKind={overlayMiniKind.kind}
+          organicActions={organicActions}
+          onSave={(savedKind) => {
+            organicActions.saveKindInline(savedKind);
+            setOverlayMiniKind(null);
+          }}
+        />
+      )}
+
+      {overlayMiniRel && organicActions && (
+        <MiniRelationEditorModal
+          key={overlayMiniRel.relation?.id ?? 'new-rel'}
+          open={true}
+          onClose={() => setOverlayMiniRel(null)}
+          story={activeStory}
+          kinds={kinds}
+          existingRelations={relationTypes}
+          userRelationPresets={organicActions.userRelationPresets}
+          initialRelation={overlayMiniRel.relation}
+          submitLabel={overlayMiniRel.relation ? 'Save Relation' : 'Create Relation'}
+          organicActions={organicActions}
+          onSave={(rel: RelationType, opts: MiniRelationSaveOptions) => {
+            organicActions.saveRelationAndMaybeLink({
+              relation: rel,
+              isNew: opts.isNew,
+              bindRole: opts.bindRole,
+              addToAtlasLocations: opts.addToAtlasLocations,
+              saveAsPreset: opts.saveAsPreset,
+              presetIntent: opts.presetIntent,
+            });
+            setOverlayMiniRel(null);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import type { AppRoute, UnitNumber } from '../types/chronicle';
 import type { ViewportCamera } from './viewportZoom';
+import type { AtlasLayerMode } from './atlasLayerCycle';
 
 export interface TimelinePageMemory {
   viewMode: 'swimlanes' | 'feed' | 'matrix' | 'diff';
@@ -27,7 +28,7 @@ export interface AtlasPageMemory {
   pinSearch: string;
   selectedPinId: string | null;
   kindFilterId: string;
-  pinTypeFilter: 'all' | 'point' | 'territory';
+  pinTypeFilter: AtlasLayerMode;
   occupiedOnly: boolean;
   hideTheories: boolean;
   mapReturnStack: Array<{ mapId: string; mapName: string }>;

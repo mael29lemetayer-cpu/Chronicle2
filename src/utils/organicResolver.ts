@@ -12,6 +12,7 @@ import type {
   CompiledStoryIndex,
   Entry,
   Kind,
+  KindField,
   KindPreset,
   OrganicIntent,
   OrganicSettings,
@@ -21,6 +22,7 @@ import type {
   Story,
   UnitNumber,
 } from '../types/chronicle';
+import type { QuickFieldKind } from './schemaFieldHelpers';
 
 export interface OrganicActions {
   userRelationPresets: RelationPreset[];
@@ -37,6 +39,33 @@ export interface OrganicActions {
     linksToEnd?: Array<{ sourceId: string; targetId: string; chapter: UnitNumber }>;
   }) => RelationType;
   saveKindInline: (kind: Kind) => Kind;
+  duplicateKindInline: (kindId: string) => Kind | null;
+  deleteKindInline: (kindId: string, reassignToKindId: string | null) => void;
+  archiveRelationInline: (relId: string, reassignToRelId?: string | null) => void;
+  deleteRelationInline: (relId: string, reassignToRelId?: string | null) => void;
+  mergeRelationInline: (sourceRelId: string, targetRelId: string) => void;
+  addOptionToFieldInline: (
+    kindId: string,
+    fieldId: string,
+    option: {
+      value: string;
+      label?: string;
+      position?: 'start' | 'end' | { afterValue: string };
+    },
+  ) => { added: boolean; normalizedValue: string };
+  addFieldToKindInline: (
+    kindId: string,
+    input: {
+      label: string;
+      quickKind: QuickFieldKind;
+      choicesText?: string;
+      direction?: 'lowest_first' | 'highest_first';
+      entryKindId?: string | null;
+    },
+  ) => KindField | null;
+  getKindUsageCount: (kindId: string) => number;
+  getRelationUsageCount: (relId: string) => number;
+  getLoggedFieldValues: (kindId: string, fieldId: string) => string[];
   rememberIntentRelation: (intent: OrganicIntent, relationTypeId: string) => void;
   dismissSuggestionKey: (key: string) => void;
   updateOrganicSettings: (patch: Partial<OrganicSettings>) => void;

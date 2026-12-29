@@ -19,6 +19,7 @@ import {
   LayoutGrid,
   LayoutList,
   Minus,
+  Pencil,
   Pin,
   Plus,
   Search,
@@ -58,6 +59,7 @@ import {
 } from './SearchablePickers';
 import { LibraryBulkBar } from './LibraryBulkBar';
 import { CsvImportExportModal } from './CsvImportExportModal';
+import { MiniKindEditorModal } from './MiniStudioModals';
 import type { BatchEntryDraft } from '../engine/workspaceHelpers';
 import { SearchInput } from './UiPrimitives';
 import { InlineStylePopover } from './SmartColorPicker';
@@ -177,9 +179,14 @@ export function LibraryView({
   const badgeStyle = settings?.badgeStyle ?? 'tint';
   const autoDarkContrast = settings?.autoDarkContrast !== false;
   const [stylingKindId, setStylingKindId] = useState<string | null>(null);
+  const [editingKindId, setEditingKindId] = useState<string | null>(null);
   const stylingKind = useMemo(
     () => (stylingKindId ? kinds.find((k) => k.id === stylingKindId) ?? null : null),
     [stylingKindId, kinds],
+  );
+  const editingKind = useMemo(
+    () => (editingKindId ? kinds.find((k) => k.id === editingKindId) ?? null : null),
+    [editingKindId, kinds],
   );
   const [prefs, setPrefs] = usePersistentState<PersistedLibraryPrefs>(
     STORAGE_KEYS.libraryPrefs(story.id),
@@ -926,9 +933,20 @@ export function LibraryView({
           />
         )}
 
-        {/* Contextual Map / Chart buttons when a single kind is selected (5.2) */}
+        {/* Contextual Edit Kind / Map / Chart buttons when a single kind is selected (5.2) */}
         {selectedKind && (
           <div className="flex items-center gap-2 shrink-0">
+            {organicActions && (
+              <button
+                type="button"
+                onClick={() => setEditingKindId(selectedKind.id)}
+                title={`Edit ${selectedKind.name} kind, fields, ladders & links`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit {selectedKind.name}
+              </button>
+            )}
             {story.features.map && selectedKind.linkable && (
               <button
                 type="button"
@@ -2585,6 +2603,31 @@ export function LibraryView({
         onOpenDraftsInBatch={onOpenDraftsInBatch}
         onClose={() => setCsvModalOpen(false)}
       />
+
+      {editingKind && organicActions && (
+        <MiniKindEditorModal
+          key={editingKind.id}
+          open={true}
+          onClose={() => setEditingKindId(null)}
+          storyId={story.id}
+          existingKinds={kinds}
+          userKindPresets={organicActions.userKindPresets}
+          initialKind={editingKind}
+          organicActions={organicActions}
+          onAfterDuplicate={(copy) => {
+            onSelectKindId(copy.id);
+          }}
+          onAfterDelete={(deletedId) => {
+            if (selectedKindId === deletedId) {
+              onSelectKindId(null);
+            }
+          }}
+          onSave={(savedKind) => {
+            organicActions.saveKindInline(savedKind);
+            setEditingKindId(null);
+          }}
+        />
+      )}
     </div>
   );
 }

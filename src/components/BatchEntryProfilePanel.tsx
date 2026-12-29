@@ -36,6 +36,7 @@ export interface BatchActiveRelationItem {
 import { createId } from '../engine/normalize';
 import type { CompressedImageResult } from '../data/mediaStore';
 import { KindFieldsEditor } from './KindFieldsEditor';
+import type { OrganicActions } from '../utils/organicResolver';
 import { SearchableOptionSelect } from './SearchablePickers';
 import { ImageCropModal } from './ImageCropModal';
 
@@ -71,6 +72,7 @@ export interface BatchEntryProfilePanelProps {
   onSetPendingPortrait?: (portrait: PendingBatchPortrait | null) => void;
   onOpenPortraitModal?: (entryId: string, chapter: UnitNumber) => void;
   onResolveTargetKindId: (refKey: string) => string | null;
+  organicActions?: OrganicActions;
 }
 
 export function BatchEntryProfilePanel({
@@ -95,6 +97,7 @@ export function BatchEntryProfilePanel({
   onSetPendingPortrait,
   onOpenPortraitModal,
   onResolveTargetKindId,
+  organicActions,
 }: BatchEntryProfilePanelProps) {
   const [showRenameBox, setShowRenameBox] = useState(Boolean(draft.renameTo?.trim()));
   const [showActiveLinks, setShowActiveLinks] = useState(false);
@@ -227,6 +230,18 @@ export function BatchEntryProfilePanel({
             ...d,
             entryFieldRefs: { ...(d.entryFieldRefs ?? {}), [fid]: tok },
           }))
+        }
+        onAddFieldOption={
+          organicActions
+            ? (fieldId, option) => organicActions.addOptionToFieldInline(kind.id, fieldId, option)
+            : undefined
+        }
+        onAddField={
+          organicActions
+            ? (input) => {
+                organicActions.addFieldToKindInline(kind.id, input);
+              }
+            : undefined
         }
       />
 

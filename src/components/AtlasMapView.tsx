@@ -11,6 +11,7 @@ import {
   Compass,
   Edit3,
   Eye,
+  EyeOff,
   Filter,
   Footprints,
   ImagePlus,
@@ -115,6 +116,13 @@ import {
   type OrganicActions,
 } from '../utils/organicResolver';
 import { AtlasDisplayPopover } from './AtlasDisplayPopover';
+import {
+  getAtlasLayerMeta,
+  getNextAtlasLayerMode,
+  isPinVisibleInLayerMode,
+  normalizeAtlasLayerMode,
+  type AtlasLayerMode,
+} from '../utils/atlasLayerCycle';
 import { ChapterSliderBar } from './ChapterSliderBar';
 import { EntryAvatar, KindIcon, MediaImage } from './KindIcon';
 import { MiniRelationEditorModal, type MiniRelationSaveOptions } from './MiniStudioModals';
@@ -433,9 +441,13 @@ export function AtlasMapView({
   const [pinSearch, setPinSearch] = useState(() => savedAtlas.pinSearch ?? '');
   const [pinPickerSearch, setPinPickerSearch] = useState('');
   const [kindFilterId, setKindFilterId] = useState<string>(() => savedAtlas.kindFilterId ?? '');
-  const [pinTypeFilter, setPinTypeFilter] = useState<'all' | 'point' | 'territory'>(
-    () => savedAtlas.pinTypeFilter ?? 'all',
+  const [pinTypeFilter, setPinTypeFilter] = useState<AtlasLayerMode>(
+    () => normalizeAtlasLayerMode(savedAtlas.pinTypeFilter),
   );
+  const layerMeta = getAtlasLayerMeta(pinTypeFilter);
+  const cyclePinTypeFilter = useCallback(() => {
+    setPinTypeFilter((prev) => getNextAtlasLayerMode(prev));
+  }, []);
   const [occupiedOnly, setOccupiedOnly] = useState(() => Boolean(savedAtlas.occupiedOnly));
   const [hideTheories, setHideTheories] = useState(() => Boolean(savedAtlas.hideTheories));
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -1088,8 +1100,7 @@ export function AtlasMapView({
         return false;
       }
       const isTerr = isTerritoryPin(pin);
-      if (pinTypeFilter === 'point' && isTerr) return false;
-      if (pinTypeFilter === 'territory' && !isTerr) return false;
+      if (!isPinVisibleInLayerMode(isTerr, pinTypeFilter)) return false;
       if (journeyOnlyMode && trackedEntryIds.length > 0 && !journeyPinIds.has(pin.id)) {
         return false;
       }
@@ -2745,6 +2756,25 @@ export function AtlasMapView({
             </div>
 
             <div className="pointer-events-auto inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface)]/90 backdrop-blur-md overflow-hidden shadow-sm max-w-full">
+              <button
+                type="button"
+                onClick={cyclePinTypeFilter}
+                data-testid="atlas-layer-cycle-btn"
+                data-layer-mode={pinTypeFilter}
+                aria-label={`Map view: ${layerMeta.label}. Tap to show ${layerMeta.nextLabel}.`}
+                title={`Showing: ${layerMeta.label} — tap to switch to ${layerMeta.nextLabel}`}
+                className={`inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium border-r border-[var(--border)] transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  pinTypeFilter !== 'all'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
+                }`}
+              >
+                {pinTypeFilter === 'all' && <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                {pinTypeFilter === 'territory' && <Pentagon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                {pinTypeFilter === 'point' && <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                {pinTypeFilter === 'none' && <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                <span>{layerMeta.shortLabel}</span>
+              </button>
               {onUpdateWorkspaceSettings && (
                 <button
                   type="button"
@@ -3048,7 +3078,7 @@ export function AtlasMapView({
               )}
 
               {/* SVG Journey Paths Layer */}
-              {journeys.length > 0 && (
+              {layerMeta.showJourneys && journeys.length > 0 && (
                 <>
                   <defs>
                     {journeys.map((j) => {
@@ -4008,15 +4038,16 @@ export function AtlasMapView({
               {(
                 [
                   ['all', 'All'],
-                  ['point', 'Pins'],
                   ['territory', 'Territories'],
+                  ['point', 'Locations'],
+                  ['none', 'None'],
                 ] as const
               ).map(([val, lbl]) => (
                 <button
                   key={val}
                   type="button"
                   onClick={() => setPinTypeFilter(val)}
-                  className={`rounded-md px-2 py-0.5 font-medium cursor-pointer ${
+                  className={`rounded-md px-2 py-0.5 font-medium whitespace-nowrap cursor-pointer ${
                     pinTypeFilter === val
                       ? 'bg-[var(--accent)] text-white'
                       : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
@@ -4482,16 +4513,37 @@ export function AtlasMapView({
           <div className="relative h-full w-full overflow-hidden">
             {renderMapStageCard()}
 
-            {/* Tiny Corner Exit Button (always unobtrusively reachable) */}
-            <button
-              type="button"
-              onClick={exitFullscreen}
-              aria-label="Exit fullscreen map"
-              title="Exit fullscreen (Esc)"
-              className="absolute top-2 left-2 z-40 flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)]/80 bg-[var(--surface)]/75 text-[var(--ink)] backdrop-blur-sm shadow-sm hover:bg-[var(--surface)] hover:border-[var(--accent)] transition-colors cursor-pointer"
-            >
-              <Minimize2 className="w-3.5 h-3.5" />
-            </button>
+            {/* Tiny Corner Exit + Quick Layer Cycle Buttons (always unobtrusively reachable) */}
+            <div className="absolute top-2 left-2 z-40 inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={exitFullscreen}
+                aria-label="Exit fullscreen map"
+                title="Exit fullscreen (Esc)"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)]/80 bg-[var(--surface)]/75 text-[var(--ink)] backdrop-blur-sm shadow-sm hover:bg-[var(--surface)] hover:border-[var(--accent)] transition-colors cursor-pointer"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={cyclePinTypeFilter}
+                data-testid="atlas-layer-cycle-btn-fs"
+                data-layer-mode={pinTypeFilter}
+                aria-label={`Map view: ${layerMeta.label}. Tap to show ${layerMeta.nextLabel}.`}
+                title={`Showing: ${layerMeta.label} — tap to switch to ${layerMeta.nextLabel}`}
+                className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium backdrop-blur-sm shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  pinTypeFilter !== 'all'
+                    ? 'border-[var(--accent)]/60 bg-[var(--surface)]/90 text-[var(--accent)]'
+                    : 'border-[var(--border)]/80 bg-[var(--surface)]/75 text-[var(--ink)] hover:bg-[var(--surface)] hover:border-[var(--accent)]'
+                }`}
+              >
+                {pinTypeFilter === 'all' && <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                {pinTypeFilter === 'territory' && <Pentagon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                {pinTypeFilter === 'point' && <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                {pinTypeFilter === 'none' && <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                <span>{layerMeta.shortLabel}</span>
+              </button>
+            </div>
 
             {/* TOP-CENTER EDGE ARROW + Collapsible Floating Controls Bar */}
             {fsTopBarOpen ? (

@@ -10,12 +10,14 @@ import {
   ChevronRight,
   CheckCircle2,
   Cloud,
+  Copy,
   Database,
   Download,
   Eye,
   EyeOff,
   FileCode2,
   GitBranch,
+  GitMerge,
   Layers,
   Link2,
   Loader2,
@@ -82,6 +84,17 @@ import {
   randomizeRelationAppearance,
 } from '../utils/customizeHelpers';
 import { loadStoryPageMemory, saveStoryPageMemoryPatch } from '../utils/pageMemory';
+import {
+  convertKindFieldType,
+  createKindFieldFromQuickInput,
+  deleteFieldFromKind,
+  duplicateKindField,
+  getFieldQuickKind,
+  moveActiveFieldOrder,
+  partitionKindFields,
+  partitionRelations,
+  type QuickFieldKind,
+} from '../utils/schemaFieldHelpers';
 import { createId, formatUnitLabel, normalizePhrase } from '../engine/normalize';
 import {
   ANDROID_OVERLAY_STATE_EVENT,
@@ -159,6 +172,8 @@ interface SettingsDesignersViewProps {
   onDeleteUserKindPreset?: (presetId: string) => void;
   onSaveRelation: (rel: RelationType, isNew: boolean) => void;
   onDeleteRelation: (relId: string, reassignToRelId: string | null) => void;
+  onPermanentDeleteRelation?: (relId: string, reassignToRelId: string | null) => void;
+  onRestoreRelation?: (relId: string) => void;
   onSaveAsTemplate: (name: string, description: string) => void;
   onImportTemplate?: (template: StoryTemplate) => void;
   onUpdateTemplate?: (templateId: string, patch: { name: string; description: string }) => void;
@@ -269,6 +284,8 @@ export function SettingsDesignersView({
   onDeleteUserKindPreset,
   onSaveRelation,
   onDeleteRelation,
+  onPermanentDeleteRelation,
+  onRestoreRelation,
   onSaveAsTemplate,
   onImportTemplate,
   onUpdateTemplate,
@@ -386,13 +403,14 @@ export function SettingsDesignersView({
   const [showIconPicker, setShowIconPicker] = useState(false);
   const [isNewKind, setIsNewKind] = useState(false);
   const [newFieldLabel, setNewFieldLabel] = useState('');
-  const [newFieldType, setNewFieldType] = useState<FieldType>('text');
+  const [newFieldQuickKind, setNewFieldQuickKind] = useState<QuickFieldKind>('text');
   const [newFieldChoices, setNewFieldChoices] = useState('');
-  const [newFieldOrdered, setNewFieldOrdered] = useState(false);
   const [newFieldDirection, setNewFieldDirection] = useState<'lowest_first' | 'highest_first'>('lowest_first');
   const [newFieldEntryKindId, setNewFieldEntryKindId] = useState<string>('');
   const [editingFieldId, setEditingFieldId] = useState<string | null>(null);
   const [editingFieldChoicesText, setEditingFieldChoicesText] = useState('');
+  const [confirmDeleteFieldId, setConfirmDeleteFieldId] = useState<string | null>(null);
+  const [showArchivedFields, setShowArchivedFields] = useState(false);
   const [deleteKindTarget, setDeleteKindTarget] = useState<Kind | null>(null);
   const [reassignKindId, setReassignKindId] = useState<string>('');
   // Peek item builder
@@ -419,6 +437,8 @@ export function SettingsDesignersView({
   });
   const [deleteRelTarget, setDeleteRelTarget] = useState<RelationType | null>(null);
   const [reassignRelId, setReassignRelId] = useState<string>('');
+  const [showArchivedRelations, setShowArchivedRelations] = useState(false);
+  const [confirmPurgeRelId, setConfirmPurgeRelId] = useState<string | null>(null);
   const relFormRef = useRef<HTMLDivElement | null>(null);
   const relNameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -430,8 +450,8 @@ export function SettingsDesignersView({
   const [pendingImportedTpl, setPendingImportedTpl] = useState<StoryTemplate | null>(null);
   const [importTplError, setImportTplError] = useState<string | null>(null);
 
-  const activeRelations = useMemo(
-    () => relationTypes.filter((r) => !r.archived),
+  const { activeRelations, archivedRelations } = useMemo(
+    () => partitionRelations(relationTypes),
     [relationTypes],
   );
 
@@ -850,16 +870,6 @@ export function SettingsDesignersView({
     const [moved] = ids.splice(indexPos, 1);
     ids.splice(nextPos, 0, moved);
     onReorderKinds(ids);
-  };
-
-  const moveFieldOrder = (fieldIdx: number, dir: -1 | 1) => {
-    if (!kindDraft) return;
-    const nextIdx = fieldIdx + dir;
-    if (nextIdx < 0 || nextIdx >= kindDraft.fields.length) return;
-    const nextFields = [...kindDraft.fields];
-    const [moved] = nextFields.splice(fieldIdx, 1);
-    nextFields.splice(nextIdx, 0, moved);
-    setKindDraft({ ...kindDraft, fields: nextFields });
   };
 
   const moveSheetSection = (secIdx: number, dir: -1 | 1) => {
@@ -2115,6 +2125,24 @@ export function SettingsDesignersView({
                         {kindPresetSavedLabel === kindDraft.name.trim() ? 'Saved Preset ✓' : 'Save as Preset'}
                       </button>
                     )}
+                    {!isNewKind && organicActions && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const copy = organicActions.duplicateKindInline(kindDraft.id);
+                          if (copy) {
+                            setKindDraft(copy);
+                            setEditingKindId(copy.id);
+                            setIsNewKind(false);
+                          }
+                        }}
+                        title="Clone this kind with all its fields, ladders & layouts"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Duplicate
+                      </button>
+                    )}
                     {!isNewKind && kinds.length > 1 && (
                       <button
                         type="button"
@@ -2512,411 +2540,542 @@ export function SettingsDesignersView({
               )}
 
               {/* Fields & Cross-Kind References Editor */}
+              {(() => {
+                const { activeFields, archivedFields } = partitionKindFields(kindDraft.fields);
+                const fq = kindFieldsSearchQuery.trim().toLowerCase();
+                const matchField = (field: KindField) =>
+                  !fq ||
+                  field.label.toLowerCase().includes(fq) ||
+                  field.id.toLowerCase().includes(fq) ||
+                  field.type.toLowerCase().includes(fq) ||
+                  field.choices.some((c) => c.value.toLowerCase().includes(fq));
+                const visibleActiveFields = activeFields.filter(matchField);
+                const visibleArchivedFields = archivedFields.filter(matchField);
+
+                const handleAddNewKindField = () => {
+                  if (!newFieldLabel.trim()) return;
+                  const nextField = createKindFieldFromQuickInput(
+                    {
+                      label: newFieldLabel,
+                      quickKind: newFieldQuickKind,
+                      choicesText: newFieldChoices,
+                      direction: newFieldDirection,
+                      entryKindId: newFieldQuickKind === 'entry' ? newFieldEntryKindId || null : null,
+                    },
+                    kindDraft.fields,
+                  );
+                  const nextCaptureLayout = kindDraft.captureLayout
+                    ? kindDraft.captureLayout.includes(`field:${nextField.id}`)
+                      ? kindDraft.captureLayout
+                      : [...kindDraft.captureLayout, `field:${nextField.id}`]
+                    : kindDraft.captureLayout;
+                  setKindDraft({
+                    ...kindDraft,
+                    fields: [...kindDraft.fields, nextField],
+                    captureLayout: nextCaptureLayout,
+                  });
+                  setNewFieldLabel('');
+                  setNewFieldChoices('');
+                };
+
+                const handleDeleteField = (fieldId: string) => {
+                  setKindDraft(deleteFieldFromKind(kindDraft, fieldId));
+                  if (editingFieldId === fieldId) setEditingFieldId(null);
+                  setConfirmDeleteFieldId(null);
+                };
+
+                return (
               <StudioAccordionSection
                 emoji="📋"
                 title="Fields, Ladders & Cross-Kind References"
                 subtitle="Tracked stats, power ranks, choices, and linked fields"
-                meta={`${activeFieldCount} active`}
+                meta={
+                  archivedFields.length > 0
+                    ? `${activeFieldCount} active · ${archivedFields.length} archived`
+                    : `${activeFieldCount} active`
+                }
                 open={isSectionOpen('kind:fields')}
                 onToggle={(next) => toggleSection('kind:fields', next)}
               >
               <div className="flex flex-col gap-2.5">
-                {(() => {
-                  const fq = kindFieldsSearchQuery.trim().toLowerCase();
-                  const indexedFields = kindDraft.fields.map((field, fIdx) => ({ field, fIdx }));
-                  const visibleFields = fq
-                    ? indexedFields.filter(
-                        ({ field }) =>
-                          field.label.toLowerCase().includes(fq) ||
-                          field.id.toLowerCase().includes(fq) ||
-                          field.type.toLowerCase().includes(fq) ||
-                          field.choices.some((c) => c.value.toLowerCase().includes(fq)),
-                      )
-                    : indexedFields;
-                  return (
-                    <>
-                      {kindDraft.fields.length > 3 && (
-                        <SearchInput
-                          value={kindFieldsSearchQuery}
-                          onChange={setKindFieldsSearchQuery}
-                          placeholder="Search fields…"
-                          ariaLabel="Search kind fields"
-                          size="sm"
-                          surface="surface-2"
-                          count={
-                            fq
-                              ? { shown: visibleFields.length, total: kindDraft.fields.length }
-                              : undefined
-                          }
-                        />
-                      )}
-                      {fq && visibleFields.length === 0 ? (
-                        <div className="text-xs text-[var(--muted)] py-2">
-                          No fields match "{kindFieldsSearchQuery}".
-                        </div>
-                      ) : (
-                        <div className="flex flex-col gap-2">
-                          {visibleFields.map(({ field, fIdx }) => {
-                            const isEditingThis = editingFieldId === field.id;
-                            const refKind = field.entryKindId ? kinds.find((k) => k.id === field.entryKindId) : null;
-                    return (
-                      <div
-                        key={field.id}
-                        className={`rounded-xl border px-3 py-2 text-xs flex flex-col gap-2 ${
-                          field.archived
-                            ? 'border-dashed border-[var(--border)] opacity-55'
-                            : 'border-[var(--border)] bg-[var(--surface-2)]'
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <span className="font-semibold text-[var(--text)]">{field.label}</span>
-                            <span className="ml-2 font-mono text-[11px] text-[var(--muted)]">
-                              .{field.id} · {field.type === 'entry' ? `ref → ${refKind ? `${refKind.sigil} ${refKind.name}` : 'any kind'}` : field.type}
-                              {field.ordered ? ` · ladder (${field.direction === 'highest_first' ? 'high → low' : 'low → high'})` : ''}
-                            </span>
-                            {field.choices.length > 0 && !isEditingThis && (
-                              <div className="mt-0.5 text-[11px] text-[var(--muted)]">
-                                {field.choices.map((c) => c.value).join(' → ')}
-                              </div>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={fIdx === 0}
-                              onClick={() => moveFieldOrder(fIdx, -1)}
-                              className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-25"
-                              title="Move field up"
-                            >
-                              <ArrowUp className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={fIdx === kindDraft.fields.length - 1}
-                              onClick={() => moveFieldOrder(fIdx, 1)}
-                              className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-25"
-                              title="Move field down"
-                            >
-                              <ArrowDown className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isEditingThis) {
-                                  setEditingFieldId(null);
-                                } else {
-                                  setEditingFieldId(field.id);
-                                  setEditingFieldChoicesText(formatChoicesInput(field.choices));
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)]"
-                            >
-                              <Pencil className="h-2.5 w-2.5" />
-                              {isEditingThis ? 'Done' : 'Edit'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setKindDraft({
-                                  ...kindDraft,
-                                  fields: kindDraft.fields.map((f) =>
-                                    f.id === field.id ? { ...f, archived: !f.archived } : f,
-                                  ),
-                                })
-                              }
-                              className="text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
-                            >
-                              {field.archived ? 'Restore' : 'Archive'}
-                            </button>
-                          </div>
-                        </div>
+                {activeFields.length > 3 && (
+                  <SearchInput
+                    value={kindFieldsSearchQuery}
+                    onChange={setKindFieldsSearchQuery}
+                    placeholder="Search fields, ladders, or links…"
+                    ariaLabel="Search kind fields"
+                    size="sm"
+                    surface="surface-2"
+                    count={
+                      fq
+                        ? { shown: visibleActiveFields.length, total: activeFields.length }
+                        : undefined
+                    }
+                  />
+                )}
 
-                        {isEditingThis && (
-                          <div className="border-t border-[var(--border)] pt-2.5 flex flex-col gap-2.5">
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                              <div className="flex flex-col gap-1">
-                                <label className="text-[11px] text-[var(--muted)]">Label</label>
-                                <input
-                                  type="text"
-                                  value={field.label}
-                                  onChange={(e) =>
-                                    setKindDraft({
-                                      ...kindDraft,
-                                      fields: kindDraft.fields.map((f) =>
-                                        f.id === field.id ? { ...f, label: e.target.value } : f,
-                                      ),
-                                    })
-                                  }
-                                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
-                                />
-                              </div>
-                              <div className="flex flex-col gap-1">
-                                <label className="text-[11px] text-[var(--muted)]">Type</label>
-                                <select
-                                  value={field.type}
-                                  onChange={(e) =>
-                                    setKindDraft({
-                                      ...kindDraft,
-                                      fields: kindDraft.fields.map((f) =>
-                                        f.id === field.id
-                                          ? { ...f, type: e.target.value as FieldType }
-                                          : f,
-                                      ),
-                                    })
-                                  }
-                                  className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
-                                >
-                                  <option value="text">Text</option>
-                                  <option value="number">Number</option>
-                                  <option value="choice">Choice / Ladder</option>
-                                  <option value="list">List (tags/skills)</option>
-                                  <option value="date">Date / Label</option>
-                                  <option value="entry">Reference to another kind</option>
-                                </select>
-                              </div>
-                              {field.type === 'entry' ? (
-                                <div className="flex flex-col gap-1">
-                                  <label className="text-[11px] text-[var(--muted)]">Target Kind</label>
-                                  <SearchableOptionSelect
-                                    value={field.entryKindId ?? ''}
-                                    onChange={(nextVal) =>
+                {visibleActiveFields.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--border)] px-3 py-3 text-xs text-[var(--muted)]">
+                    {fq
+                      ? `No active fields match "${kindFieldsSearchQuery}".`
+                      : 'No active fields yet. Add a stat, ordered ladder, or cross-kind link below.'}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {visibleActiveFields.map((field, activeIdx) => {
+                      const isEditingThis = editingFieldId === field.id;
+                      const isConfirmingDelete = confirmDeleteFieldId === field.id;
+                      const refKind = field.entryKindId
+                        ? kinds.find((k) => k.id === field.entryKindId)
+                        : null;
+                      return (
+                        <div
+                          key={field.id}
+                          className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-xs flex flex-col gap-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="font-semibold text-[var(--text)]">{field.label}</span>
+                              <span className="ml-2 font-mono text-[11px] text-[var(--muted)]">
+                                .{field.id} ·{' '}
+                                {field.type === 'entry'
+                                  ? `ref → ${refKind ? `${refKind.sigil} ${refKind.name}` : 'any kind'}`
+                                  : field.type}
+                                {field.ordered
+                                  ? ` · ladder (${field.direction === 'highest_first' ? 'high → low' : 'low → high'})`
+                                  : ''}
+                              </span>
+                              {field.choices.length > 0 && !isEditingThis && (
+                                <div className="mt-0.5 text-[11px] text-[var(--muted)]">
+                                  {field.choices.map((c) => c.value).join(' → ')}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {!fq && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={activeIdx === 0}
+                                    onClick={() =>
                                       setKindDraft({
                                         ...kindDraft,
-                                        fields: kindDraft.fields.map((f) =>
-                                          f.id === field.id
-                                            ? { ...f, entryKindId: nextVal || null }
-                                            : f,
-                                        ),
+                                        fields: moveActiveFieldOrder(kindDraft.fields, field.id, -1),
                                       })
                                     }
-                                    options={[
-                                      { value: '', label: 'Any kind' },
-                                      ...kinds.map((k) => ({
-                                        value: k.id,
-                                        label: k.name,
-                                        sigil: k.sigil,
-                                        color: k.color,
-                                      })),
-                                    ]}
-                                    allowClear={false}
-                                    placeholder="Any kind"
-                                    searchPlaceholder="Search kinds…"
-                                    ariaLabel="Target kind for reference field"
-                                  />
-                                </div>
-                              ) : (
+                                    className="rounded p-1 text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-25 cursor-pointer"
+                                    title="Move field up"
+                                    aria-label={`Move ${field.label} up`}
+                                  >
+                                    <ArrowUp className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={activeIdx === visibleActiveFields.length - 1}
+                                    onClick={() =>
+                                      setKindDraft({
+                                        ...kindDraft,
+                                        fields: moveActiveFieldOrder(kindDraft.fields, field.id, 1),
+                                      })
+                                    }
+                                    className="rounded p-1 text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-25 cursor-pointer"
+                                    title="Move field down"
+                                    aria-label={`Move ${field.label} down`}
+                                  >
+                                    <ArrowDown className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setKindDraft({
+                                    ...kindDraft,
+                                    fields: duplicateKindField(kindDraft.fields, field.id),
+                                  })
+                                }
+                                className="rounded p-1 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                                title="Duplicate field"
+                                aria-label={`Duplicate ${field.label}`}
+                              >
+                                <Copy className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteFieldId(null);
+                                  if (isEditingThis) {
+                                    setEditingFieldId(null);
+                                  } else {
+                                    setEditingFieldId(field.id);
+                                    setEditingFieldChoicesText(formatChoicesInput(field.choices));
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
+                              >
+                                <Pencil className="h-2.5 w-2.5" />
+                                {isEditingThis ? 'Done' : 'Edit'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (editingFieldId === field.id) setEditingFieldId(null);
+                                  setConfirmDeleteFieldId(null);
+                                  setKindDraft({
+                                    ...kindDraft,
+                                    fields: kindDraft.fields.map((f) =>
+                                      f.id === field.id ? { ...f, archived: true } : f,
+                                    ),
+                                  });
+                                }}
+                                title="Hide field from active forms (reversible in Archived tray)"
+                                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer"
+                              >
+                                Archive
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmDeleteFieldId(isConfirmingDelete ? null : field.id)
+                                }
+                                title="Delete field permanently"
+                                aria-label={`Delete field ${field.label}`}
+                                className="rounded p-1 text-[var(--muted)] hover:bg-[var(--danger)]/10 hover:text-[var(--danger)] cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {isConfirmingDelete && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 py-2 text-[11px]">
+                              <span className="text-[var(--text)]">
+                                Delete <span className="font-semibold">“{field.label}”</span> permanently?
+                                Historical chapter logs stay safe, but this field will be removed.
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteFieldId(null)}
+                                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteField(field.id)}
+                                  className="rounded-md bg-[var(--danger)] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {isEditingThis && (
+                            <div className="border-t border-[var(--border)] pt-2.5 flex flex-col gap-2.5">
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                 <div className="flex flex-col gap-1">
-                                  <label className="text-[11px] text-[var(--muted)]">AI Hint</label>
+                                  <label className="text-[11px] text-[var(--muted)]">Label</label>
                                   <input
                                     type="text"
-                                    value={field.aiHint ?? ''}
+                                    value={field.label}
                                     onChange={(e) =>
                                       setKindDraft({
                                         ...kindDraft,
                                         fields: kindDraft.fields.map((f) =>
-                                          f.id === field.id ? { ...f, aiHint: e.target.value } : f,
+                                          f.id === field.id ? { ...f, label: e.target.value } : f,
                                         ),
                                       })
                                     }
-                                    placeholder="Optional extraction hint..."
                                     className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
                                   />
                                 </div>
-                              )}
-                            </div>
-
-                            {field.type === 'choice' && (
-                              <div className="flex flex-col gap-2">
                                 <div className="flex flex-col gap-1">
-                                  <label className="text-[11px] text-[var(--muted)]">
-                                    Choices (comma-separated, optional value:Label)
-                                  </label>
-                                  <input
-                                    type="text"
-                                    value={editingFieldChoicesText}
+                                  <label className="text-[11px] text-[var(--muted)]">Type</label>
+                                  <select
+                                    value={getFieldQuickKind(field)}
                                     onChange={(e) => {
-                                      setEditingFieldChoicesText(e.target.value);
+                                      const nextQuick = e.target.value as QuickFieldKind;
+                                      const loggedValues =
+                                        (nextQuick === 'choice' || nextQuick === 'ladder') &&
+                                        !isNewKind &&
+                                        organicActions
+                                          ? organicActions.getLoggedFieldValues(
+                                              kindDraft.id,
+                                              field.id,
+                                            )
+                                          : [];
+                                      const converted = convertKindFieldType(field, nextQuick, {
+                                        existingLoggedValues: loggedValues,
+                                        entryKindId:
+                                          nextQuick === 'entry'
+                                            ? field.entryKindId ??
+                                              kinds.find((k) => k.id !== kindDraft.id)?.id ??
+                                              null
+                                            : null,
+                                      });
                                       setKindDraft({
                                         ...kindDraft,
                                         fields: kindDraft.fields.map((f) =>
-                                          f.id === field.id
-                                            ? { ...f, choices: parseChoicesInput(e.target.value) }
-                                            : f,
+                                          f.id === field.id ? converted : f,
                                         ),
                                       });
+                                      if (nextQuick === 'choice' || nextQuick === 'ladder') {
+                                        setEditingFieldChoicesText(
+                                          formatChoicesInput(converted.choices),
+                                        );
+                                      }
                                     }}
-                                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
-                                  />
+                                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
+                                  >
+                                    <option value="text">Text</option>
+                                    <option value="number">Number</option>
+                                    <option value="choice">Choices</option>
+                                    <option value="ladder">Ordered Ladder</option>
+                                    <option value="list">List (tags/skills)</option>
+                                    <option value="date">Date / Label</option>
+                                    <option value="entry">Cross-Kind Link</option>
+                                  </select>
                                 </div>
-                                <div className="flex flex-wrap items-center gap-3">
-                                  <label className="inline-flex items-center gap-1.5 text-[var(--text)] cursor-pointer">
+                                {field.type === 'entry' ? (
+                                  <div className="flex flex-col gap-1">
+                                    <label className="text-[11px] text-[var(--muted)]">Target Kind</label>
+                                    <SearchableOptionSelect
+                                      value={field.entryKindId ?? ''}
+                                      onChange={(nextVal) =>
+                                        setKindDraft({
+                                          ...kindDraft,
+                                          fields: kindDraft.fields.map((f) =>
+                                            f.id === field.id
+                                              ? { ...f, entryKindId: nextVal || null }
+                                              : f,
+                                          ),
+                                        })
+                                      }
+                                      options={[
+                                        { value: '', label: 'Any kind' },
+                                        ...kinds.map((k) => ({
+                                          value: k.id,
+                                          label: k.name,
+                                          sigil: k.sigil,
+                                          color: k.color,
+                                        })),
+                                      ]}
+                                      allowClear={false}
+                                      placeholder="Any kind"
+                                      searchPlaceholder="Search kinds…"
+                                      ariaLabel="Target kind for reference field"
+                                    />
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-col gap-1">
+                                    <label className="text-[11px] text-[var(--muted)]">AI Hint</label>
                                     <input
-                                      type="checkbox"
-                                      checked={field.ordered}
+                                      type="text"
+                                      value={field.aiHint ?? ''}
                                       onChange={(e) =>
                                         setKindDraft({
                                           ...kindDraft,
                                           fields: kindDraft.fields.map((f) =>
-                                            f.id === field.id ? { ...f, ordered: e.target.checked } : f,
+                                            f.id === field.id ? { ...f, aiHint: e.target.value } : f,
+                                          ),
+                                        })
+                                      }
+                                      placeholder="Optional extraction hint..."
+                                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+
+                              {field.type === 'choice' && (
+                                <div className="flex flex-col gap-2">
+                                  <div className="flex flex-col gap-1">
+                                    <label className="text-[11px] text-[var(--muted)]">
+                                      Choices (comma-separated, optional value:Label)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editingFieldChoicesText}
+                                      onChange={(e) => {
+                                        setEditingFieldChoicesText(e.target.value);
+                                        setKindDraft({
+                                          ...kindDraft,
+                                          fields: kindDraft.fields.map((f) =>
+                                            f.id === field.id
+                                              ? { ...f, choices: parseChoicesInput(e.target.value) }
+                                              : f,
+                                          ),
+                                        });
+                                      }}
+                                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)] outline-none"
+                                    />
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-3">
+                                    <label className="inline-flex items-center gap-1.5 text-[var(--text)] cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={field.ordered}
+                                        onChange={(e) =>
+                                          setKindDraft({
+                                            ...kindDraft,
+                                            fields: kindDraft.fields.map((f) =>
+                                              f.id === field.id ? { ...f, ordered: e.target.checked } : f,
+                                            ),
+                                          })
+                                        }
+                                        className="accent-[var(--accent)]"
+                                      />
+                                      Ordered ladder (1-tap Rank Up / Down)
+                                    </label>
+                                    {field.ordered && (
+                                      <select
+                                        value={field.direction ?? 'lowest_first'}
+                                        onChange={(e) =>
+                                          setKindDraft({
+                                            ...kindDraft,
+                                            fields: kindDraft.fields.map((f) =>
+                                              f.id === field.id
+                                                ? {
+                                                    ...f,
+                                                    direction: e.target.value as 'lowest_first' | 'highest_first',
+                                                  }
+                                                : f,
+                                            ),
+                                          })
+                                        }
+                                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text)]"
+                                      >
+                                        <option value="lowest_first">First listed is lowest (Bronze → Gold)</option>
+                                        <option value="highest_first">First listed is highest (Seq 0 → Seq 9)</option>
+                                      </select>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text)]">
+                                {(
+                                  [
+                                    ['showOnCapture', 'Show in Capture'],
+                                    ['showOnPeek', 'Show on Peek'],
+                                    ['tracked', 'Track history'],
+                                    ['groupBy', 'Groupable in Library'],
+                                  ] as Array<['showOnCapture' | 'showOnPeek' | 'tracked' | 'groupBy', string]>
+                                ).map(([prop, label]) => (
+                                  <label key={prop} className="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(field[prop])}
+                                      onChange={(e) =>
+                                        setKindDraft({
+                                          ...kindDraft,
+                                          fields: kindDraft.fields.map((f) =>
+                                            f.id === field.id ? { ...f, [prop]: e.target.checked } : f,
                                           ),
                                         })
                                       }
                                       className="accent-[var(--accent)]"
                                     />
-                                    Ordered ladder (1-tap Rank Up / Down)
+                                    {label}
                                   </label>
-                                  {field.ordered && (
-                                    <select
-                                      value={field.direction ?? 'lowest_first'}
-                                      onChange={(e) =>
-                                        setKindDraft({
-                                          ...kindDraft,
-                                          fields: kindDraft.fields.map((f) =>
-                                            f.id === field.id
-                                              ? {
-                                                  ...f,
-                                                  direction: e.target.value as 'lowest_first' | 'highest_first',
-                                                }
-                                              : f,
-                                          ),
-                                        })
-                                      }
-                                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text)]"
-                                    >
-                                      <option value="lowest_first">First listed is lowest (Bronze → Gold)</option>
-                                      <option value="highest_first">First listed is highest (Seq 0 → Seq 9)</option>
-                                    </select>
-                                  )}
-                                </div>
+                                ))}
                               </div>
-                            )}
-
-                            <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text)]">
-                              {(
-                                [
-                                  ['showOnCapture', 'Show in Capture'],
-                                  ['showOnPeek', 'Show on Peek'],
-                                  ['tracked', 'Track history'],
-                                  ['groupBy', 'Groupable in Library'],
-                                ] as Array<['showOnCapture' | 'showOnPeek' | 'tracked' | 'groupBy', string]>
-                              ).map(([prop, label]) => (
-                                <label key={prop} className="inline-flex items-center gap-1.5 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(field[prop])}
-                                    onChange={(e) =>
-                                      setKindDraft({
-                                        ...kindDraft,
-                                        fields: kindDraft.fields.map((f) =>
-                                          f.id === field.id ? { ...f, [prop]: e.target.checked } : f,
-                                        ),
-                                      })
-                                    }
-                                    className="accent-[var(--accent)]"
-                                  />
-                                  {label}
-                                </label>
-                              ))}
                             </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-                      )}
-                    </>
-                  );
-                })()}
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
-                {/* Add Field Form */}
-                <div className="rounded-xl border border-dashed border-[var(--border)] p-3 flex flex-col gap-2 text-xs">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {/* Streamlined 1-Click Add Field / Ladder / Cross-Kind Composer */}
+                <div className="rounded-xl border border-dashed border-[var(--border)] p-3 flex flex-col gap-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        ['text', 'Text'],
+                        ['number', 'Number'],
+                        ['choice', 'Choices'],
+                        ['ladder', 'Ordered Ladder'],
+                        ['entry', 'Cross-Kind Link'],
+                        ['list', 'List'],
+                        ['date', 'Date'],
+                      ] as Array<[QuickFieldKind, string]>
+                    ).map(([qk, label]) => (
+                      <button
+                        key={qk}
+                        type="button"
+                        onClick={() => {
+                          setNewFieldQuickKind(qk);
+                          if (qk === 'entry' && !newFieldEntryKindId && kinds.length > 0) {
+                            setNewFieldEntryKindId(
+                              kinds.find((k) => k.id !== kindDraft.id)?.id ?? kinds[0].id,
+                            );
+                          }
+                        }}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                          newFieldQuickKind === qk
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
                     <input
                       type="text"
                       value={newFieldLabel}
                       onChange={(e) => setNewFieldLabel(e.target.value)}
-                      placeholder="New field label (e.g. Hometown, Rank)..."
-                      className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[var(--text)] outline-none"
-                    />
-                    <select
-                      value={newFieldType}
-                      onChange={(e) => {
-                        const t = e.target.value as FieldType;
-                        setNewFieldType(t);
-                        if (t === 'entry' && !newFieldEntryKindId && kinds.length > 0) {
-                          setNewFieldEntryKindId(kinds.find((k) => k.id !== kindDraft.id)?.id ?? kinds[0].id);
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddNewKindField();
                         }
                       }}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[var(--text)]"
-                    >
-                      <option value="text">Text</option>
-                      <option value="number">Number</option>
-                      <option value="choice">Choice / Ladder</option>
-                      <option value="list">List (tags/skills)</option>
-                      <option value="date">Date / Label</option>
-                      <option value="entry">Reference to another kind</option>
-                    </select>
+                      placeholder={
+                        newFieldQuickKind === 'ladder'
+                          ? 'Ladder label (e.g. Sequence, Cultivation Realm, Rank)...'
+                          : newFieldQuickKind === 'entry'
+                            ? 'Cross-kind link label (e.g. Pathway, Home Base, Mentor)...'
+                            : 'New field label (e.g. Hometown, Bounty, Status)...'
+                      }
+                      className="flex-1 min-w-[200px] rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                    />
                     <button
                       type="button"
                       disabled={!newFieldLabel.trim()}
-                      onClick={() => {
-                        const fid = normalizePhrase(newFieldLabel).replace(/\s+/g, '_') || createId('f');
-                        const choices = newFieldType === 'choice' ? parseChoicesInput(newFieldChoices) : [];
-                        const nextField: KindField = {
-                          id: fid,
-                          label: newFieldLabel.trim(),
-                          type: newFieldType,
-                          choices,
-                          ordered: newFieldType === 'choice' && newFieldOrdered,
-                          direction: newFieldDirection,
-                          entryKindId: newFieldType === 'entry' ? newFieldEntryKindId || null : null,
-                          tracked: true,
-                          showOnPeek: true,
-                          showOnCapture: true,
-                          groupBy: newFieldType === 'choice' || newFieldType === 'entry',
-                          aiHint: '',
-                          archived: false,
-                        };
-                        setKindDraft({
-                          ...kindDraft,
-                          fields: [...kindDraft.fields, nextField],
-                        });
-                        setNewFieldLabel('');
-                        setNewFieldChoices('');
-                        setNewFieldOrdered(false);
-                      }}
-                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 font-semibold text-white disabled:opacity-40"
+                      onClick={handleAddNewKindField}
+                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 font-semibold text-white disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      + Add Field
+                      + Add {newFieldQuickKind === 'ladder' ? 'Ladder' : newFieldQuickKind === 'entry' ? 'Link' : 'Field'}
                     </button>
                   </div>
-                  {newFieldType === 'choice' && (
-                    <div className="flex flex-wrap items-center gap-3">
+
+                  {(newFieldQuickKind === 'choice' || newFieldQuickKind === 'ladder') && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <input
                         type="text"
                         value={newFieldChoices}
                         onChange={(e) => setNewFieldChoices(e.target.value)}
-                        placeholder="Comma-separated values (e.g. Bronze, Silver, Gold)"
-                        className="flex-1 min-w-[200px] rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[var(--text)] outline-none"
+                        placeholder={
+                          newFieldQuickKind === 'ladder'
+                            ? 'Ordered steps comma-separated (e.g. Bronze, Silver, Gold or Seq 9, Seq 8)'
+                            : 'Choices comma-separated (e.g. Alive, Missing, Dead)'
+                        }
+                        className="flex-1 min-w-[200px] rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[var(--text)] outline-none focus:border-[var(--accent)]"
                       />
-                      <label className="inline-flex items-center gap-1.5 text-[var(--text)] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={newFieldOrdered}
-                          onChange={(e) => setNewFieldOrdered(e.target.checked)}
-                          className="accent-[var(--accent)]"
-                        />
-                        Ordered ladder
-                      </label>
-                      {newFieldOrdered && (
+                      {newFieldQuickKind === 'ladder' && (
                         <select
                           value={newFieldDirection}
                           onChange={(e) =>
                             setNewFieldDirection(e.target.value as 'lowest_first' | 'highest_first')
                           }
-                          className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[11px] text-[var(--text)]"
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-[11px] text-[var(--text)]"
                         >
                           <option value="lowest_first">Low → High</option>
                           <option value="highest_first">High → Low</option>
@@ -2924,7 +3083,8 @@ export function SettingsDesignersView({
                       )}
                     </div>
                   )}
-                  {newFieldType === 'entry' && (
+
+                  {newFieldQuickKind === 'entry' && (
                     <div className="flex flex-wrap items-center gap-2">
                       <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" />
                       <span className="text-[var(--muted)]">Points to entries of kind:</span>
@@ -2948,13 +3108,91 @@ export function SettingsDesignersView({
                         />
                       </div>
                       <span className="text-[11px] text-[var(--muted)]">
-                        (Clickable link on sheets & survives renames)
+                        (Clickable link on sheets &amp; survives renames)
                       </span>
                     </div>
                   )}
                 </div>
+
+                {/* Collapsed Archived Fields Tray (keeps archived fields out of the active workspace) */}
+                {archivedFields.length > 0 && (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden text-xs">
+                    <button
+                      type="button"
+                      aria-expanded={showArchivedFields}
+                      onClick={() => setShowArchivedFields((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-medium text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {showArchivedFields ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        Archived fields ({archivedFields.length})
+                      </span>
+                      <span className="text-[11px]">Hidden from forms &amp; sheets</span>
+                    </button>
+                    {showArchivedFields && (
+                      <div className="border-t border-[var(--border)] p-2.5 flex flex-col gap-1.5">
+                        {visibleArchivedFields.map((field) => {
+                          const refKind = field.entryKindId
+                            ? kinds.find((k) => k.id === field.entryKindId)
+                            : null;
+                          return (
+                            <div
+                              key={field.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 px-2.5 py-1.5"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-medium text-[var(--muted)] line-through">
+                                  {field.label}
+                                </span>
+                                <span className="ml-2 font-mono text-[10px] text-[var(--muted)]">
+                                  .{field.id} ·{' '}
+                                  {field.ordered
+                                    ? 'ladder'
+                                    : field.type === 'entry'
+                                      ? `ref → ${refKind ? refKind.name : 'any kind'}`
+                                      : field.type}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setKindDraft({
+                                      ...kindDraft,
+                                      fields: kindDraft.fields.map((f) =>
+                                        f.id === field.id ? { ...f, archived: false } : f,
+                                      ),
+                                    })
+                                  }
+                                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                                >
+                                  Restore
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteField(field.id)}
+                                  aria-label={`Permanently delete archived field ${field.label}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--danger)]/35 bg-[var(--danger)]/10 px-2 py-0.5 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/20 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
               </StudioAccordionSection>
+                );
+              })()}
 
               {/* Advanced Kind Settings Fold: Status/Summary/Subtitle/Roles/AI Hint */}
               <StudioAccordionSection
@@ -3632,6 +3870,82 @@ export function SettingsDesignersView({
                   )}
                 </div>
               )}
+
+              {/* Collapsed "Archived relations" drawer */}
+              {archivedRelations.length > 0 && (
+                <div className="mt-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden text-xs">
+                  <button
+                    type="button"
+                    aria-expanded={showArchivedRelations}
+                    onClick={() => setShowArchivedRelations((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left font-medium text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {showArchivedRelations ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                      Archived relations ({archivedRelations.length})
+                    </span>
+                  </button>
+                  {showArchivedRelations && (
+                    <div className="border-t border-[var(--border)] p-2.5 flex flex-col gap-1.5">
+                      {archivedRelations.map((r) => (
+                        <div
+                          key={r.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 px-2.5 py-1.5"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0 opacity-60"
+                              style={{ backgroundColor: r.color }}
+                            />
+                            <span className="truncate text-[var(--muted)] line-through">
+                              {r.name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {onRestoreRelation && (
+                              <button
+                                type="button"
+                                onClick={() => onRestoreRelation(r.id)}
+                                className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                              >
+                                Restore
+                              </button>
+                            )}
+                            {onPermanentDeleteRelation && (
+                              confirmPurgeRelId === r.id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onPermanentDeleteRelation(r.id, null);
+                                    setConfirmPurgeRelId(null);
+                                  }}
+                                  className="rounded-md bg-[var(--danger)] px-2 py-0.5 text-[11px] font-semibold text-white cursor-pointer"
+                                >
+                                  Confirm
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmPurgeRelId(r.id)}
+                                  aria-label={`Delete archived relation ${r.name} permanently`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--danger)]/35 bg-[var(--danger)]/10 px-2 py-0.5 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/20 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Delete
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Right column: Short New/Edit Form (replaces list under 1024px) */}
@@ -3705,18 +4019,18 @@ export function SettingsDesignersView({
                             }}
                             className="shrink-0 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 cursor-pointer"
                           >
-                            Archive
+                            Archive / Delete
                           </button>
                         </>
                       )}
                     </div>
                   </div>
 
-                  {/* Reassign-or-Archive Deletion Wizard */}
+                  {/* Reassign, Archive, or Permanently Delete Relation Wizard */}
                   {deleteRelTarget?.id === relDraft.id && (
                     <div className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3.5 flex flex-col gap-2.5 text-xs">
                       <div className="font-semibold text-[var(--text)]">
-                        Archive “{relDraft.name}”? (
+                        Remove “{relDraft.name}”? (
                         {activeLinkCountsByRel.get(relDraft.id) ?? 0} active links currently use this relation)
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -3726,7 +4040,7 @@ export function SettingsDesignersView({
                           onChange={(e) => setReassignRelId(e.target.value)}
                           className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text)]"
                         >
-                          <option value="">Archive only (keep historical links as-is)</option>
+                          <option value="">Keep historical links as-is</option>
                           {activeRelations
                             .filter((r) => r.id !== relDraft.id)
                             .map((r) => (
@@ -3736,14 +4050,29 @@ export function SettingsDesignersView({
                             ))}
                         </select>
                       </div>
-                      <div className="flex justify-end gap-2">
+                      <div className="flex flex-wrap items-center justify-end gap-2">
                         <button
                           type="button"
                           onClick={() => setDeleteRelTarget(null)}
-                          className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                          className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer mr-auto"
                         >
                           Cancel
                         </button>
+                        {organicActions && reassignRelId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              organicActions.mergeRelationInline(relDraft.id, reassignRelId);
+                              setDeleteRelTarget(null);
+                              setRelMobileFormOpen(false);
+                            }}
+                            title="Move all links and keep this relation's phrases as aliases on the target relation"
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-1 font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white cursor-pointer"
+                          >
+                            <GitMerge className="h-3 w-3" />
+                            Merge into target
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -3751,10 +4080,24 @@ export function SettingsDesignersView({
                             setDeleteRelTarget(null);
                             setRelMobileFormOpen(false);
                           }}
-                          className="rounded-md bg-[var(--danger)] px-3 py-1 font-semibold text-white cursor-pointer"
+                          className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
                         >
-                          {reassignRelId ? 'Reassign & Archive' : 'Archive Relation'}
+                          {reassignRelId ? 'Reassign & Archive' : 'Archive (hide)'}
                         </button>
+                        {onPermanentDeleteRelation && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onPermanentDeleteRelation(relDraft.id, reassignRelId || null);
+                              setDeleteRelTarget(null);
+                              setRelMobileFormOpen(false);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md bg-[var(--danger)] px-3 py-1 font-semibold text-white cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            {reassignRelId ? 'Reassign & Delete' : 'Delete permanently'}
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}

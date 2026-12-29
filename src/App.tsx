@@ -116,6 +116,17 @@ import {
 } from './utils/storySyncEngine';
 import { upsertUserKindPreset } from './utils/customizeHelpers';
 import {
+  addFieldToKind,
+  addOptionToKindField,
+  collectLoggedFieldValues,
+  countKindUsage,
+  countRelationUsage,
+  deleteRelationPermanently,
+  duplicateKindDefinition,
+  mergeRelationInto,
+  restoreArchivedRelation,
+} from './utils/schemaFieldHelpers';
+import {
   applyExecutionPlan,
   changeEntryKindWithMapping,
   compileFormulas,
@@ -4173,6 +4184,8 @@ export default function App() {
         return relation;
       },
       saveKindInline: (kind: Kind) => {
+        const isUpdate = storyKinds.some((k) => k.id === kind.id);
+        const label = isUpdate ? `Updated kind "${kind.name}"` : `Created kind "${kind.name}"`;
         commitDb(
           (prev) => {
             const exists = prev.kinds.some((k) => k.id === kind.id);
@@ -4183,11 +4196,122 @@ export default function App() {
                 : [...prev.kinds, kind],
             };
           },
-          `Created kind "${kind.name}"`,
+          label,
         );
-        showUndo(`Created kind "${kind.name}"`);
+        showUndo(label);
         return kind;
       },
+      duplicateKindInline: (kindId: string) => {
+        const source = storyKinds.find((k) => k.id === kindId);
+        if (!source) return null;
+        const copy = duplicateKindDefinition(source, storyKinds, SUGGESTED_SIGILS);
+        const label = `Duplicated kind "${source.name}" → "${copy.name}"`;
+        commitDb(
+          (prev) => ({
+            ...prev,
+            kinds: [...prev.kinds, copy],
+          }),
+          label,
+        );
+        showUndo(label);
+        return copy;
+      },
+      deleteKindInline: (kindId: string, reassignToKindId: string | null) => {
+        const now = Date.now();
+        const targetKind = storyKinds.find((k) => k.id === kindId);
+        const label = reassignToKindId
+          ? `Deleted kind "${targetKind?.name ?? ''}" & reassigned entries`
+          : `Moved kind "${targetKind?.name ?? ''}" to Bin`;
+        commitDb(
+          (prev) => ({
+            ...prev,
+            kinds: reassignToKindId
+              ? prev.kinds.filter((k) => k.id !== kindId)
+              : prev.kinds.map((k) => (k.id === kindId ? { ...k, deletedAt: now } : k)),
+            entries: prev.entries.map((e) => {
+              if (e.kindId !== kindId) return e;
+              return reassignToKindId
+                ? { ...e, kindId: reassignToKindId }
+                : { ...e, deletedAt: now };
+            }),
+          }),
+          label,
+        );
+        showUndo(label);
+      },
+      archiveRelationInline: (relId: string, reassignToRelId: string | null = null) => {
+        const label = reassignToRelId
+          ? 'Reassigned links & archived relation'
+          : 'Archived relation';
+        commitDb(
+          (prev) =>
+            reassignRelationAndArchive(prev, activeStory.id, relId, reassignToRelId ?? null),
+          label,
+        );
+        showUndo(label);
+      },
+      deleteRelationInline: (relId: string, reassignToRelId: string | null = null) => {
+        const label = reassignToRelId
+          ? 'Reassigned links & deleted relation'
+          : 'Deleted relation permanently';
+        commitDb(
+          (prev) =>
+            deleteRelationPermanently(prev, activeStory.id, relId, reassignToRelId ?? null),
+          label,
+        );
+        showUndo(label);
+      },
+      mergeRelationInline: (sourceRelId: string, targetRelId: string) => {
+        const src = storyRelations.find((r) => r.id === sourceRelId);
+        const dst = storyRelations.find((r) => r.id === targetRelId);
+        if (!src || !dst || sourceRelId === targetRelId) return;
+        const label = `Merged "${src.name}" into "${dst.name}"`;
+        commitDb(
+          (prev) => mergeRelationInto(prev, activeStory.id, sourceRelId, targetRelId),
+          label,
+        );
+        showUndo(label);
+      },
+      addOptionToFieldInline: (kindId, fieldId, option) => {
+        const targetKind = storyKinds.find((k) => k.id === kindId);
+        if (!targetKind) return { added: false, normalizedValue: option.value.trim() };
+        const result = addOptionToKindField(targetKind, fieldId, option);
+        if (!result.added) {
+          return { added: false, normalizedValue: result.normalizedValue };
+        }
+        const fieldLabel = targetKind.fields.find((f) => f.id === fieldId)?.label ?? 'field';
+        const label = `Added "${result.normalizedValue}" to ${fieldLabel}`;
+        commitDb(
+          (prev) => ({
+            ...prev,
+            kinds: prev.kinds.map((k) => (k.id === kindId ? result.kind : k)),
+          }),
+          label,
+        );
+        showUndo(label);
+        return { added: true, normalizedValue: result.normalizedValue };
+      },
+      addFieldToKindInline: (kindId, input) => {
+        const targetKind = storyKinds.find((k) => k.id === kindId);
+        if (!targetKind || !input.label.trim()) return null;
+        const { kind: updatedKind, field } = addFieldToKind(targetKind, input);
+        const label = `Added field "${field.label}" to ${targetKind.name}`;
+        commitDb(
+          (prev) => ({
+            ...prev,
+            kinds: prev.kinds.map((k) => (k.id === kindId ? updatedKind : k)),
+          }),
+          label,
+        );
+        showUndo(label);
+        return field;
+      },
+      getKindUsageCount: (kindId: string) =>
+        countKindUsage(db, activeStory.id, kindId).entryCount,
+      getRelationUsageCount: (relId: string) =>
+        countRelationUsage(db, activeStory.id, relId).opCount,
+      getLoggedFieldValues: (kindId: string, fieldId: string) =>
+        collectLoggedFieldValues(db, activeStory.id, kindId, fieldId),
       rememberIntentRelation: (intent: OrganicIntent, relationTypeId: string) => {
         const eff = getEffectiveOrganicSettings(activeStory);
         updateActiveStory({
@@ -4243,10 +4367,11 @@ export default function App() {
     [
       activeStory,
       commitDb,
-      db.userKindPresets,
-      db.userRelationPresets,
+      db,
       showToast,
       showUndo,
+      storyKinds,
+      storyRelations,
       updateActiveStory,
     ],
   );
@@ -5973,6 +6098,7 @@ export default function App() {
                 media={storyMedia}
                 index={index}
                 entryId={openEntryId}
+                organicActions={organicActions}
                 onBack={handleNavBack}
                 backLabel={backNavLabel}
                 onPeekEntry={(id) => setPeekEntryId(id)}
@@ -7272,6 +7398,25 @@ export default function App() {
                       ? 'Reassigned links & archived relation'
                       : 'Archived relation',
                   );
+                }}
+                onPermanentDeleteRelation={(relId, reassignToRelId) => {
+                  commitDb(
+                    (prev) =>
+                      deleteRelationPermanently(prev, activeStory.id, relId, reassignToRelId),
+                    'Deleted relation permanently',
+                  );
+                  showUndo(
+                    reassignToRelId
+                      ? 'Reassigned links & deleted relation'
+                      : 'Deleted relation permanently',
+                  );
+                }}
+                onRestoreRelation={(relId) => {
+                  commitDb(
+                    (prev) => restoreArchivedRelation(prev, activeStory.id, relId),
+                    'Restored relation',
+                  );
+                  showToast('Restored relation');
                 }}
                 onSaveAsTemplate={(name, description) => {
                   const tpl = extractTemplateFromStory(db, activeStory.id, name, description);

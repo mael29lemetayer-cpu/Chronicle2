@@ -114,6 +114,8 @@ import {
   type AffiliationStint,
 } from '../utils/stintResolver';
 import { loadStoryPageMemory, saveStoryPageMemoryPatch } from '../utils/pageMemory';
+import type { OrganicActions } from '../utils/organicResolver';
+import { MiniKindEditorModal } from './MiniStudioModals';
 
 export interface RenameEntryPayload {
   mode: 'chapter_change' | 'fix_typo';
@@ -134,6 +136,7 @@ interface EntrySheetViewProps {
   media: MediaItem[];
   index: CompiledStoryIndex;
   entryId: string;
+  organicActions?: OrganicActions;
   onBack: () => void;
   backLabel?: string;
   onPeekEntry: (id: string) => void;
@@ -190,6 +193,7 @@ export function EntrySheetView({
   media,
   index,
   entryId,
+  organicActions,
   onBack,
   backLabel = 'Library',
   onPeekEntry,
@@ -225,6 +229,7 @@ export function EntrySheetView({
   onOpenFolioWithWidget,
 }: EntrySheetViewProps) {
   const [portraitModalOpen, setPortraitModalOpen] = useState(false);
+  const [editingKindOpen, setEditingKindOpen] = useState(false);
   const [portraitModalMediaId, setPortraitModalMediaId] = useState<string | null>(null);
   const [descViewMode, setDescViewMode] = useState<'merged' | 'log'>('merged');
   const [addingDesc, setAddingDesc] = useState(false);
@@ -1328,6 +1333,18 @@ export function EntrySheetView({
                 <KindIcon name={snap.kind.icon} className="w-3.5 h-3.5" />
                 {snap.kind.name} ({snap.kind.sigil})
               </span>
+              {organicActions && (
+                <button
+                  type="button"
+                  onClick={() => setEditingKindOpen(true)}
+                  title={`Edit ${snap.kind.name} kind, fields & ladders`}
+                  aria-label={`Edit ${snap.kind.name} kind`}
+                  className="inline-flex items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-muted)] hover:border-[var(--border)] hover:bg-[var(--surface-subtle)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+                >
+                  <Edit3 className="w-3 h-3" />
+                  Edit kind
+                </button>
+              )}
               {snap.status && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -5076,6 +5093,26 @@ export function EntrySheetView({
           onDeletePortrait={(mediaId) => onDeletePortrait?.(mediaId)}
           onJumpToChapter={onJumpToChapter}
           onOpenFullGallery={onOpenFullGallery}
+        />
+      )}
+      {editingKindOpen && organicActions && (
+        <MiniKindEditorModal
+          key={snap.kind.id}
+          open={true}
+          onClose={() => setEditingKindOpen(false)}
+          storyId={story.id}
+          existingKinds={kinds}
+          userKindPresets={organicActions.userKindPresets}
+          initialKind={snap.kind}
+          organicActions={organicActions}
+          onAfterDelete={() => {
+            setEditingKindOpen(false);
+            onBack();
+          }}
+          onSave={(savedKind) => {
+            organicActions.saveKindInline(savedKind);
+            setEditingKindOpen(false);
+          }}
         />
       )}
     </div>
